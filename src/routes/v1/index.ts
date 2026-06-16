@@ -1,0 +1,45 @@
+import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+
+import type { Env } from "../../config/env.js";
+import type { Db } from "../../db/client.js";
+import { createAuthRoute } from "./auth.js";
+import { createOperatorRoute } from "./operator.js";
+
+type V1RouteOptions = {
+  db?: Db;
+  env?: Env;
+};
+
+const V1IndexResponseSchema = z.object({
+  version: z.literal("v1"),
+  status: z.literal("ready"),
+});
+
+const route = createRoute({
+  method: "get",
+  path: "/",
+  tags: ["system"],
+  responses: {
+    200: {
+      description: "Versioned API mount status",
+      content: {
+        "application/json": {
+          schema: V1IndexResponseSchema,
+        },
+      },
+    },
+  },
+});
+
+export function createV1Route(options: V1RouteOptions = {}) {
+  const v1Route = new OpenAPIHono().openapi(route, (c) => c.json({ version: "v1", status: "ready" }));
+
+  if (options.db && options.env) {
+    v1Route.route("/", createAuthRoute({ db: options.db, env: options.env }));
+    v1Route.route("/", createOperatorRoute({ db: options.db, env: options.env }));
+  }
+
+  return v1Route;
+}
+
+export const v1Route = createV1Route();

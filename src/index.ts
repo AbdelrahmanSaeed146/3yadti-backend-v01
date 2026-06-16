@@ -1,0 +1,43 @@
+import "dotenv/config";
+
+import { serve } from "@hono/node-server";
+
+import { createApp } from "./app.js";
+import { loadEnv } from "./config/env.js";
+import { createDb } from "./db/client.js";
+import { startBoss } from "./jobs/boss.js";
+import { createDbReadinessCheck } from "./system/readiness.js";
+
+const env = loadEnv();
+const { db, pool } = createDb(env.DATABASE_URL, { runtimeRole: env.DATABASE_RUNTIME_ROLE });
+const boss = env.NODE_ENV === "test" ? undefined : await startBoss(env.DATABASE_URL);
+const app = createApp({
+  db,
+  env,
+  readinessCheck: createDbReadinessCheck(pool),
+});
+
+const server = serve(
+  {
+    fetch: app.fetch,
+    port: env.PORT,
+  },
+  (info) => {
+    console.log(`backend_3yadti listening on http://localhost:${info.port}`);
+  },
+);
+
+async function shutdown(signal: string) {
+  console.log(`Received ${signal}, shutting down`);
+  server.close();
+  await boss?.stop();
+  await pool.end();
+}
+
+process.on("SIGINT", () => {
+  void shutdown("SIGINT");
+});
+
+process.on("SIGTERM", () => {
+  void shutdown("SIGTERM");
+});
