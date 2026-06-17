@@ -174,6 +174,39 @@ export const branches = pgTable(
   }),
 );
 
+export const specialties = pgTable(
+  "specialties",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    slug: text("slug").notNull(),
+    nameAr: text("name_ar").notNull(),
+    nameEn: text("name_en").notNull(),
+    isActive: boolean("is_active").notNull().default(true),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    slugUnique: uniqueIndex("uq_specialties_slug").on(table.slug),
+  }),
+);
+
+export const clinicSpecialties = pgTable(
+  "clinic_specialties",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    specialtyId: uuid("specialty_id")
+      .notNull()
+      .references(() => specialties.id, { onDelete: "restrict" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.tenantId, table.specialtyId], name: "pk_clinic_specialties" }),
+    specialtyIdx: index("idx_clinic_specialties_specialty_id").on(table.specialtyId),
+  }),
+);
+
 export const doctors = pgTable(
   "doctors",
   {
@@ -185,6 +218,7 @@ export const doctors = pgTable(
     slug: text("slug").notNull(),
     displayName: text("display_name").notNull(),
     specialty: text("specialty").notNull(),
+    primarySpecialtyId: uuid("primary_specialty_id").references(() => specialties.id, { onDelete: "restrict" }),
     bio: text("bio"),
     status: text("status").notNull().default("active"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -193,6 +227,29 @@ export const doctors = pgTable(
   (table) => ({
     tenantIdx: index("idx_doctors_tenant_id").on(table.tenantId),
     tenantSlugUnique: uniqueIndex("uq_doctors_tenant_slug").on(table.tenantId, table.slug),
+  }),
+);
+
+export const doctorSpecialties = pgTable(
+  "doctor_specialties",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    doctorId: uuid("doctor_id")
+      .notNull()
+      .references(() => doctors.id, { onDelete: "cascade" }),
+    specialtyId: uuid("specialty_id")
+      .notNull()
+      .references(() => specialties.id, { onDelete: "restrict" }),
+    isPrimary: boolean("is_primary").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.doctorId, table.specialtyId], name: "pk_doctor_specialties" }),
+    tenantIdx: index("idx_doctor_specialties_tenant_id").on(table.tenantId),
+    specialtyIdx: index("idx_doctor_specialties_specialty_id").on(table.specialtyId),
+    onePrimaryUnique: uniqueIndex("uq_doctor_specialties_one_primary").on(table.doctorId).where(sql`is_primary = true`),
   }),
 );
 

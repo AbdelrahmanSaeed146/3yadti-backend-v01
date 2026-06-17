@@ -4,6 +4,14 @@ import type { Db } from "../db/client.js";
 import { availabilityRules, branches, clinicMemberships, doctors, doctorServices, services, tenants } from "../db/schema.js";
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
+import {
+  clinicSpecialtyRows,
+  doctorSpecialtyRows,
+  replaceClinicSpecialties,
+  replaceDoctorSpecialties,
+  specialtySlugsFromInput,
+  type SpecialtyRow,
+} from "../specialties/service.js";
 
 type ClinicOperation<T> = (tx: DbTransaction) => Promise<T>;
 
@@ -18,6 +26,7 @@ export type CreateBranchInput = {
 export type UpdateClinicProfileInput = {
   displayName: string;
   specialty?: string;
+  specialtySlugs?: string[];
   contactPhoneE164?: string;
 };
 
@@ -36,7 +45,9 @@ export type SubscriptionSelectionInput = {
 export type CreateDoctorInput = {
   slug: string;
   displayName: string;
-  specialty: string;
+  specialty?: string;
+  primarySpecialtySlug?: string;
+  specialtySlugs?: string[];
   bio?: string;
 };
 
@@ -65,12 +76,14 @@ export async function onboardingStatus(db: Db, userId: string, clinicId: string)
     const missingSteps = missingOnboardingSteps(counts);
     const tenantRows = await tx.select().from(tenants).where(eq(tenants.id, clinicId)).limit(1);
     const tenant = tenantRows[0]!;
+    const specialties = await clinicSpecialtyRows(tx, clinicId);
 
     return {
       clinicId,
       slug: tenant.slug,
       displayName: tenant.displayName,
       specialty: tenant.specialty,
+      specialties,
       contactPhoneE164: tenant.contactPhoneE164,
       paymentMethods: tenant.paymentMethods,
       packageKey: tenant.packageKey,
@@ -86,18 +99,21 @@ export async function onboardingStatus(db: Db, userId: string, clinicId: string)
 
 export async function updateClinicProfile(db: Db, userId: string, clinicId: string, input: UpdateClinicProfileInput) {
   return withSetupAccess(db, userId, clinicId, async (tx) => {
+    const normalizedSlugs = specialtySlugsFromInput({ specialtySlugs: input.specialtySlugs, legacySpecialty: input.specialty });
     const tenantRows = await tx
       .update(tenants)
       .set({
         displayName: input.displayName,
-        specialty: input.specialty,
+        specialty: normalizedSlugs[0],
         contactPhoneE164: input.contactPhoneE164,
         updatedAt: new Date(),
       })
       .where(eq(tenants.id, clinicId))
       .returning();
 
-    return tenantRows[0]!;
+    const specialties = await replaceClinicSpecialties(tx, clinicId, { specialtySlugs: input.specialtySlugs, legacySpecialty: input.specialty });
+
+    return withClinicSpecialties(tenantRows[0]!, specialties);
   });
 }
 
@@ -109,7 +125,7 @@ export async function replacePaymentMethods(db: Db, userId: string, clinicId: st
       .where(eq(tenants.id, clinicId))
       .returning();
 
-    return tenantRows[0]!;
+    return withClinicSpecialties(tenantRows[0]!, await clinicSpecialtyRows(tx, clinicId));
   });
 }
 
@@ -126,7 +142,7 @@ export async function updateSubscriptionSelection(db: Db, userId: string, clinic
       .where(eq(tenants.id, clinicId))
       .returning();
 
-    return tenantRows[0]!;
+    return withClinicSpecialties(tenantRows[0]!, await clinicSpecialtyRows(tx, clinicId));
   });
 }
 
@@ -147,12 +163,14 @@ export async function completeOnboarding(db: Db, userId: string, clinicId: strin
     await tx.update(tenants).set({ onboardingCompletedAt: new Date(), updatedAt: new Date() }).where(eq(tenants.id, clinicId));
     const tenantRows = await tx.select().from(tenants).where(eq(tenants.id, clinicId)).limit(1);
     const tenant = tenantRows[0]!;
+    const specialties = await clinicSpecialtyRows(tx, clinicId);
 
     return {
       clinicId,
       slug: tenant.slug,
       displayName: tenant.displayName,
       specialty: tenant.specialty,
+      specialties,
       contactPhoneE164: tenant.contactPhoneE164,
       paymentMethods: tenant.paymentMethods,
       packageKey: tenant.packageKey,
@@ -183,16 +201,29 @@ export async function createBranch(db: Db, userId: string, clinicId: string, inp
 }
 
 export async function listDoctors(db: Db, userId: string, clinicId: string) {
-  return withSetupAccess(db, userId, clinicId, (tx) =>
-    tx.select().from(doctors).where(eq(doctors.status, "active")).orderBy(asc(doctors.displayName)),
-  );
+  return withSetupAccess(db, userId, clinicId, async (tx) => {
+    const doctorRows = await tx.select().from(doctors).where(eq(doctors.status, "active")).orderBy(asc(doctors.displayName));
+    return withDoctorSpecialties(tx, doctorRows);
+  });
 }
 
 export async function createDoctor(db: Db, userId: string, clinicId: string, input: CreateDoctorInput) {
   return handleUniqueConflict(async () =>
     withSetupAccess(db, userId, clinicId, async (tx) => {
-      const insertedDoctors = await tx.insert(doctors).values({ ...input, tenantId: clinicId }).returning();
-      return insertedDoctors[0]!;
+      const specialtySlugs = specialtySlugsFromInput({ specialtySlugs: input.specialtySlugs, legacySpecialty: input.specialty });
+      const specialty = input.specialty ?? input.primarySpecialtySlug ?? specialtySlugs[0];
+      const insertedDoctors = await tx
+        .insert(doctors)
+        .values({ slug: input.slug, displayName: input.displayName, specialty: specialty ?? "", bio: input.bio, tenantId: clinicId })
+        .returning();
+      const insertedDoctor = insertedDoctors[0]!;
+      const doctorSpecialties = await replaceDoctorSpecialties(tx, clinicId, insertedDoctor.id, {
+        specialtySlugs: input.specialtySlugs,
+        legacySpecialty: input.specialty,
+        primarySpecialtySlug: input.primarySpecialtySlug,
+      });
+
+      return withDoctorSpecialty(insertedDoctor, doctorSpecialties.primary, doctorSpecialties.specialties);
     }),
   );
 }
@@ -380,4 +411,29 @@ function availabilityRows(tx: DbTransaction, doctorId: string) {
     .from(availabilityRules)
     .where(eq(availabilityRules.doctorId, doctorId))
     .orderBy(asc(availabilityRules.dayOfWeek), asc(availabilityRules.startTime));
+}
+
+function withClinicSpecialties<T extends typeof tenants.$inferSelect>(tenant: T, specialties: SpecialtyRow[]) {
+  return { ...tenant, specialties };
+}
+
+async function withDoctorSpecialties<T extends typeof doctors.$inferSelect>(tx: DbTransaction, doctorRows: T[]) {
+  const specialtiesByDoctor = await doctorSpecialtyRows(
+    tx,
+    doctorRows.map((doctor) => doctor.id),
+  );
+
+  return doctorRows.map((doctor) => {
+    const specialtyGroup = specialtiesByDoctor.get(doctor.id) ?? { primary: null, specialties: [] };
+    return withDoctorSpecialty(doctor, specialtyGroup.primary, specialtyGroup.specialties);
+  });
+}
+
+function withDoctorSpecialty<T extends typeof doctors.$inferSelect>(doctor: T, primary: SpecialtyRow | null, specialties: SpecialtyRow[]) {
+  return {
+    ...doctor,
+    specialty: primary?.nameEn ?? doctor.specialty,
+    primarySpecialty: primary,
+    specialties,
+  };
 }

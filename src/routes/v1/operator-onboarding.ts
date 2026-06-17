@@ -32,6 +32,7 @@ const DoctorParamsSchema = IdParamsSchema.extend({ doctor_id: z.string().uuid() 
 const DurationSchema = z.union([z.literal(10), z.literal(15), z.literal(20), z.literal(30), z.literal(60)]);
 const TimeSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 const PackageKeySchema = z.enum(["free", "starter", "pro", "premium"]);
+const SpecialtySlugSchema = z.string().trim().min(2).max(80).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 const SlugSchema = z
   .string()
   .min(2)
@@ -66,12 +67,20 @@ const BranchSchema = z.object({
   is_primary: z.boolean(),
   status: z.string(),
 });
+const SpecialtySchema = z.object({
+  id: z.string().uuid(),
+  slug: z.string(),
+  name_ar: z.string(),
+  name_en: z.string(),
+});
 const DoctorSchema = z.object({
   id: z.string().uuid(),
   tenant_id: z.string().uuid(),
   slug: z.string(),
   display_name: z.string(),
   specialty: z.string(),
+  primary_specialty: SpecialtySchema.nullable(),
+  specialties: z.array(SpecialtySchema),
   bio: z.string().nullable(),
   status: z.string(),
 });
@@ -105,6 +114,7 @@ const ClinicSetupSchema = z.object({
   slug: z.string(),
   display_name: z.string(),
   specialty: z.string().nullable(),
+  specialties: z.array(SpecialtySchema),
   contact_phone_e164: z.string().nullable(),
   payment_methods: z.array(z.object({ kind: z.string(), enabled: z.boolean(), detail: z.string().optional() })),
   package_key: PackageKeySchema,
@@ -123,6 +133,7 @@ const CreateBranchSchema = z.object({
 const UpdateClinicProfileSchema = z.object({
   display_name: z.string().trim().min(2).max(120),
   specialty: z.string().trim().min(2).max(120).optional(),
+  specialty_slugs: z.array(SpecialtySlugSchema).max(12).optional(),
   contact_phone: OptionalPhoneSchema,
 });
 const PaymentMethodSchema = z.object({
@@ -141,8 +152,13 @@ const SubscriptionSelectionSchema = z.object({
 const CreateDoctorSchema = z.object({
   slug: SlugSchema,
   display_name: z.string().trim().min(2).max(120),
-  specialty: z.string().trim().min(2).max(120),
+  specialty: z.string().trim().min(2).max(120).optional(),
+  primary_specialty_slug: SpecialtySlugSchema.optional(),
+  specialty_slugs: z.array(SpecialtySlugSchema).max(8).optional(),
   bio: z.string().trim().max(1000).optional(),
+}).refine((input) => input.primary_specialty_slug || input.specialty || (input.specialty_slugs?.length ?? 0) > 0, {
+  message: "primary specialty is required",
+  path: ["primary_specialty_slug"],
 });
 const CreateServiceSchema = z.object({
   name: z.string().trim().min(2).max(120),
@@ -310,6 +326,7 @@ function registerClinicProfile(route: OpenAPIHono, options: OperatorOnboardingRo
     const clinic = await updateClinicProfile(options.db, account.user.id, params.clinic_id, withoutUndefined({
       displayName: payload.display_name,
       specialty: payload.specialty,
+      specialtySlugs: payload.specialty_slugs,
       contactPhoneE164: payload.contact_phone,
     }));
 
@@ -463,6 +480,8 @@ function doctorInput(payload: z.infer<typeof CreateDoctorSchema>) {
     slug: payload.slug,
     displayName: payload.display_name,
     specialty: payload.specialty,
+    primarySpecialtySlug: payload.primary_specialty_slug,
+    specialtySlugs: payload.specialty_slugs,
     bio: payload.bio,
   });
 }
@@ -508,6 +527,7 @@ function onboardingResponse(status: Awaited<ReturnType<typeof onboardingStatus>>
       slug: status.slug,
       display_name: status.displayName,
       specialty: status.specialty,
+      specialties: status.specialties.map(specialtyResponse),
       contact_phone_e164: status.contactPhoneE164,
       payment_methods: paymentMethodsResponse(status.paymentMethods),
       package_key: packageKeyResponse(status.packageKey),
@@ -533,6 +553,7 @@ function clinicResponse(clinic: Awaited<ReturnType<typeof updateClinicProfile>>)
     slug: clinic.slug,
     display_name: clinic.displayName,
     specialty: clinic.specialty,
+    specialties: clinic.specialties.map(specialtyResponse),
     contact_phone_e164: clinic.contactPhoneE164,
     payment_methods: paymentMethodsResponse(clinic.paymentMethods),
     package_key: packageKeyResponse(clinic.packageKey),
@@ -586,8 +607,19 @@ function doctorResponse(doctor: Awaited<ReturnType<typeof listDoctors>>[number])
     slug: doctor.slug,
     display_name: doctor.displayName,
     specialty: doctor.specialty,
+    primary_specialty: doctor.primarySpecialty ? specialtyResponse(doctor.primarySpecialty) : null,
+    specialties: doctor.specialties.map(specialtyResponse),
     bio: doctor.bio,
     status: doctor.status,
+  };
+}
+
+function specialtyResponse(specialty: { id: string; slug: string; nameAr: string; nameEn: string }) {
+  return {
+    id: specialty.id,
+    slug: specialty.slug,
+    name_ar: specialty.nameAr,
+    name_en: specialty.nameEn,
   };
 }
 

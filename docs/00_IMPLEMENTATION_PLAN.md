@@ -50,7 +50,7 @@ Backend modules: auth, identity, tenants, onboarding, catalog seed readers, bill
 Tables:
 - Identity: `users`, `user_phones`, `user_emails`, `auth_sessions`, `otp_challenges`, `recovery_challenges`
 - Tenant: `tenants`, `clinics`, `branches`, `clinic_memberships`
-- Catalog: `doctors`, `services`, `doctor_services`, `availability_rules`
+- Catalog: `specialties`, `clinic_specialties`, `doctors`, `doctor_specialties`, `services`, `doctor_services`, `availability_rules`
 - Billing: `subscriptions`, `credit_accounts`, `promo_redemptions`
 - Audit: `audit_logs`
 
@@ -88,7 +88,7 @@ Done:
 - Owner can create a clinic from an empty account.
 - Clinic switcher lists memberships and pending invites.
 - Onboarding persists each step and resumes correctly.
-- Completed clinic has branch, services, doctors, availability, subscription shell, and owner membership.
+- Completed clinic has branch, clinic specialties, doctors with primary specialties, services, availability, subscription shell, and owner membership.
 
 ## Flow 2 - Public Discovery Pages
 

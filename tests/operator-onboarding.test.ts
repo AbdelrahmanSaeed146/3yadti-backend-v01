@@ -47,7 +47,11 @@ describeWithDb("operator onboarding flow", () => {
       clinic: {
         tenant_id: tenantId,
         display_name: "Setup Clinic Updated",
-        specialty: "Dermatology",
+        specialty: "dermatology",
+        specialties: [
+          { slug: "dermatology", name_en: "Dermatology" },
+          { slug: "dentistry", name_en: "Dentistry" },
+        ],
         contact_phone_e164: "+201000000000",
       },
     });
@@ -68,6 +72,15 @@ describeWithDb("operator onboarding flow", () => {
     const branch = await createBranch(ownerToken, tenantId);
     const doctor = await createDoctor(ownerToken, tenantId);
     const service = await createService(ownerToken, tenantId);
+
+    expect(doctor).toMatchObject({
+      specialty: "Dentistry",
+      primary_specialty: { slug: "dentistry", name_en: "Dentistry" },
+      specialties: [
+        { slug: "dentistry", name_en: "Dentistry" },
+        { slug: "orthopedics", name_en: "Orthopedics" },
+      ],
+    });
 
     await expect(mapDoctorServices(ownerToken, tenantId, doctor.id, service.id)).resolves.toMatchObject({
       services: [{ doctor_id: doctor.id, service_id: service.id }],
@@ -169,7 +182,7 @@ describeWithDb("operator onboarding flow", () => {
       method: "PATCH",
       body: JSON.stringify({
         display_name: "Setup Clinic Updated",
-        specialty: "Dermatology",
+        specialty_slugs: ["dermatology", "dentistry"],
         contact_phone: "01000000000",
       }),
       headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
@@ -237,14 +250,15 @@ describeWithDb("operator onboarding flow", () => {
       body: JSON.stringify({
         slug: `dr-${randomUUID().slice(0, 8)}`,
         display_name: "Dr Flow",
-        specialty: "Dentistry",
+        primary_specialty_slug: "dentistry",
+        specialty_slugs: ["dentistry", "orthopedics"],
       }),
       headers: {
         Authorization: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
       },
     });
-    const payload = (await response.json()) as { doctor: { id: string } };
+    const payload = (await response.json()) as { doctor: { id: string } & Record<string, unknown> };
 
     expect(response.status).toBe(201);
     return payload.doctor;

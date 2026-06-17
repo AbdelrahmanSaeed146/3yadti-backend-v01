@@ -43,6 +43,13 @@
       "when": 1781760600000,
       "tag": "0005_registration_and_onboarding_shell",
       "breakpoints": false
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1781787600000,
+      "tag": "0006_multi_specialty_model",
+      "breakpoints": false
     }
   ]
 }

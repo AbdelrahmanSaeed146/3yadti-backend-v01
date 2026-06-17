@@ -34,12 +34,13 @@ Response errors use the shared envelope:
 | `POST /auth/recovery/request` | public | none | Request: `phone` or `email`. Response is always generic. Side effect: recovery ledger/audit. |
 | `POST /auth/recovery/verify` | public | none | Request: recovery token, new phone when applicable. Response: next OTP step or session. |
 | `GET /operator/clinics` | operator-session | membership | Response: active clinic cards, pending invites, badges. |
-| `POST /operator/clinics` | operator-session | none for new owner | Request: clinic basics. Response: tenant, clinic, owner membership, onboarding state. |
+| `POST /operator/clinics` | operator-session | none for new owner | Request: `display_name`, `slug`, optional `specialty_slugs[]`, optional `contact_phone`. Response: tenant, clinic, owner membership, onboarding state. |
 | `GET /operator/clinics/{clinic_id}/onboarding` | operator-session | owner or manager | Response: computed onboarding counts, missing gates, and completion flag. Cross-tenant returns `404`. |
+| `PATCH /operator/clinics/{clinic_id}/profile` | operator-session | owner or manager | Request: `display_name`, optional `specialty_slugs[]`, optional `contact_phone`. Response: clinic profile with `specialties[]`. |
 | `GET /operator/clinics/{clinic_id}/branches` | operator-session | owner or manager | Response: active branches for onboarding resume. |
 | `POST /operator/clinics/{clinic_id}/branches` | operator-session | owner or manager | Request: `name`, `city`, `address_line`, optional `phone`, optional `is_primary`. Response: branch. |
 | `GET /operator/clinics/{clinic_id}/doctors` | operator-session | owner or manager | Response: active doctors for onboarding resume. |
-| `POST /operator/clinics/{clinic_id}/doctors` | operator-session | owner or manager | Request: `slug`, `display_name`, `specialty`, optional `bio`. Response: doctor. |
+| `POST /operator/clinics/{clinic_id}/doctors` | operator-session | owner or manager | Request: `slug`, `display_name`, `primary_specialty_slug`, optional `specialty_slugs[]`, optional legacy `specialty`, optional `bio`. Response: doctor with `primary_specialty` and `specialties[]`. |
 | `GET /operator/clinics/{clinic_id}/services` | operator-session | owner or manager | Response: active services. |
 | `POST /operator/clinics/{clinic_id}/services` | operator-session | owner or manager | Request: `name`, `duration_minutes` in `10/15/20/30/60`, optional `price_egp`. Response: service. |
 | `GET /operator/clinics/{clinic_id}/doctors/{doctor_id}/services` | operator-session | owner or manager | Response: doctor-service mappings for onboarding resume. |

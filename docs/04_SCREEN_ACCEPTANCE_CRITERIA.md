@@ -179,6 +179,7 @@ Given new owner registers, when onboarding completes, then a tenant is ready for
 
 Acceptance:
 - Onboarding cannot complete without doctor, service, and hours.
+- Clinic profile supports one or more platform specialties; each created doctor has a clear primary specialty.
 - Doctor invite creates loginable account.
 - Service price is required.
 - Payment methods are saved as display-only.

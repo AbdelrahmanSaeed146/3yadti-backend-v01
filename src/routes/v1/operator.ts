@@ -17,6 +17,7 @@ const SlugSchema = z
   .max(80)
   .transform((rawSlug) => rawSlug.trim().toLowerCase())
   .pipe(z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/));
+const SpecialtySlugSchema = z.string().trim().min(2).max(80).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 
 const ClinicSchema = z.object({
   membership_id: z.string().uuid().optional(),
@@ -44,6 +45,7 @@ const CreateClinicSchema = z.object({
   display_name: z.string().trim().min(2).max(120),
   slug: SlugSchema,
   specialty: z.string().trim().min(2).max(120).optional(),
+  specialty_slugs: z.array(SpecialtySlugSchema).max(12).optional(),
   contact_phone: z
     .string()
     .optional()
@@ -135,6 +137,7 @@ export function createOperatorRoute(options: OperatorRouteOptions) {
       displayName: payload.display_name,
       slug: payload.slug,
       specialty: payload.specialty,
+      specialtySlugs: payload.specialty_slugs,
       contactPhoneE164: payload.contact_phone,
     }));
 
