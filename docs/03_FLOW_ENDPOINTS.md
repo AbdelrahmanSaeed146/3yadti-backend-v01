@@ -53,10 +53,10 @@ Response errors use the shared envelope:
 
 | Endpoint | Auth | Permission | Contract |
 | --- | --- | --- | --- |
-| `GET /public/clinics/{slug}` | public | none | Response: clinic profile, branches, doctors, services, public reviews, payment display notes. Hidden/suspended returns public-safe unavailable state or `404` as appropriate. |
-| `GET /public/clinics/{slug}/availability-summary` | public | none | Query: `specialty`, `from`, `days`. Response: doctor today badges and next available slot summary. |
-| `GET /public/doctors/{slug}` | public | none | Response: doctor profile, clinic rows, branches for info, services by clinic, cross-clinic reviews. |
-| `POST /public/clinic-reports` | public | none | Request: clinic slug, reason, text, optional contact. Response: report id. |
+| `GET /public/clinics/{slug}` | public | none | Response: `clinic` with `id`, `slug`, `display_name`, `contact_phone_e164`, display-only `payment_methods`, derived `specialties[]`, active `branches[]`, active `doctors[]`, per-doctor `services[]`, per-doctor weekly `availability_rules[]`, and clinic `reviews`. Draft/unlisted/suspended/archived clinics return `404`. |
+| `GET /public/clinics/{slug}/availability-summary` | public | none | Query: optional `specialty`, optional `from` date, optional `days` 1-31. Response: `clinic_slug`, date window, and doctor rows with `today`, `next_available`, or `not_available`. Current Flow 2 summary is based on weekly availability rules only; real slot conflicts and holds arrive in Flow 3. |
+| `GET /public/doctors/{slug}` | public | none | Response: shared public doctor profile with primary/additional specialties, reviews, and `clinics[]`; each clinic row includes branch info and services. Doctor slug lookup uses the public doctor index and then reads each clinic through tenant-scoped RLS. |
+| `POST /public/clinic-reports` | public | none | Request: `clinic_slug`, `reason` (`appears_closed`, `wrong_info`, `unsafe_or_unlicensed`, `other`), optional `details`, optional `contact`. Response: `report.id`, `status`, `created_at`. Rate limiting is still pending the shared rate-limit layer. |
 
 ## Booking Funnel
 

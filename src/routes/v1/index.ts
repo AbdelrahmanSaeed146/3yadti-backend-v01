@@ -5,6 +5,7 @@ import type { Db } from "../../db/client.js";
 import { createAuthRoute } from "./auth.js";
 import { createOperatorRoute } from "./operator.js";
 import { createOperatorOnboardingRoute } from "./operator-onboarding.js";
+import { createPublicDiscoveryRoute } from "./public-discovery.js";
 
 type V1RouteOptions = {
   db?: Db;
@@ -39,6 +40,7 @@ export function createV1Route(options: V1RouteOptions = {}) {
     v1Route.route("/", createAuthRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createOperatorRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createOperatorOnboardingRoute({ db: options.db, env: options.env }));
+    v1Route.route("/", createPublicDiscoveryRoute({ db: options.db }));
   }
 
   return v1Route;

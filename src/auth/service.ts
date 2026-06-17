@@ -4,7 +4,7 @@ import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
 
 import type { Env } from "../config/env.js";
 import type { Db } from "../db/client.js";
-import { authSessions, clinicMemberships, emailChallenges, otpChallenges, tenants, userEmails, userPhones, users } from "../db/schema.js";
+import { authSessions, clinicMemberships, emailChallenges, otpChallenges, publicClinicSlugs, tenants, userEmails, userPhones, users } from "../db/schema.js";
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
 import { replaceClinicSpecialties, specialtySlugsFromInput } from "../specialties/service.js";
@@ -244,6 +244,7 @@ async function insertOperatorClinic(db: Db, input: CreateOperatorClinicInput) {
       specialty: specialtySlugsFromInput({ specialtySlugs: input.specialtySlugs, legacySpecialty: input.specialty })[0],
       contactPhoneE164: input.contactPhoneE164,
     });
+    await tx.insert(publicClinicSlugs).values({ slug: input.slug, tenantId, isListed: false });
     await replaceClinicSpecialties(tx, tenantId, { specialtySlugs: input.specialtySlugs, legacySpecialty: input.specialty });
     await tx.insert(clinicMemberships).values({
       tenantId,

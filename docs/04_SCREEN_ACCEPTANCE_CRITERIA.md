@@ -39,10 +39,11 @@ Given an active clinic slug, when the page loads, then it shows clinic profile, 
 
 Acceptance:
 - Public response includes only active public doctors/services.
-- Specialty filtering is supported by query.
-- Suspended or archived clinics do not expose bookable slots.
+- Specialty filtering is derived from active doctors and their specialties.
+- Draft, suspended, archived, or unlisted clinics return `404`.
 - Report clinic creates a report without login.
 - Empty doctors/services/reviews states render from explicit empty API arrays.
+- SEO metadata, `MedicalClinic` JSON-LD, `robots.txt`, `sitemap.xml`, and `llms.txt` exist for the implemented public surface.
 
 ### `/dr/[slug]` - Doctor Public Page
 
@@ -53,6 +54,7 @@ Acceptance:
 - Clinic branches are shown as information, not alternate booking entry choices.
 - Booking entry pins doctor plus selected clinic.
 - A doctor with no active clinics shows a clear unavailable state.
+- Doctor page emits physician JSON-LD and data-driven page metadata.
 
 ### `/c/[slug]/book` - Booking Funnel
 

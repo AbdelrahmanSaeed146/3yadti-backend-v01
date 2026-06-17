@@ -50,6 +50,13 @@
       "when": 1781787600000,
       "tag": "0006_multi_specialty_model",
       "breakpoints": false
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1781793000000,
+      "tag": "0007_public_discovery",
+      "breakpoints": false
     }
   ]
 }

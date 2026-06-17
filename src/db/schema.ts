@@ -207,6 +207,23 @@ export const clinicSpecialties = pgTable(
   }),
 );
 
+export const publicClinicSlugs = pgTable(
+  "public_clinic_slugs",
+  {
+    slug: text("slug").primaryKey(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    isListed: boolean("is_listed").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantUnique: uniqueIndex("uq_public_clinic_slugs_tenant").on(table.tenantId),
+    listedIdx: index("idx_public_clinic_slugs_listed").on(table.isListed),
+  }),
+);
+
 export const doctors = pgTable(
   "doctors",
   {
@@ -227,6 +244,27 @@ export const doctors = pgTable(
   (table) => ({
     tenantIdx: index("idx_doctors_tenant_id").on(table.tenantId),
     tenantSlugUnique: uniqueIndex("uq_doctors_tenant_slug").on(table.tenantId, table.slug),
+  }),
+);
+
+export const publicDoctorSlugs = pgTable(
+  "public_doctor_slugs",
+  {
+    doctorId: uuid("doctor_id")
+      .primaryKey()
+      .references(() => doctors.id, { onDelete: "cascade" }),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    slug: text("slug").notNull(),
+    isListed: boolean("is_listed").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    slugIdx: index("idx_public_doctor_slugs_slug").on(table.slug),
+    tenantIdx: index("idx_public_doctor_slugs_tenant_id").on(table.tenantId),
+    listedIdx: index("idx_public_doctor_slugs_listed").on(table.isListed),
   }),
 );
 
@@ -319,6 +357,49 @@ export const availabilityRules = pgTable(
   (table) => ({
     tenantDoctorIdx: index("idx_availability_rules_tenant_doctor").on(table.tenantId, table.doctorId),
     branchIdx: index("idx_availability_rules_branch_id").on(table.branchId),
+  }),
+);
+
+export const reviews = pgTable(
+  "reviews",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    doctorId: uuid("doctor_id").references(() => doctors.id, { onDelete: "set null" }),
+    patientDisplayName: text("patient_display_name").notNull().default("Verified patient"),
+    clinicRating: integer("clinic_rating"),
+    doctorRating: integer("doctor_rating"),
+    body: text("body"),
+    status: text("status").notNull().default("published"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantCreatedIdx: index("idx_reviews_tenant_created_at").on(table.tenantId, table.createdAt),
+    doctorCreatedIdx: index("idx_reviews_doctor_created_at").on(table.doctorId, table.createdAt),
+    statusIdx: index("idx_reviews_status").on(table.status),
+  }),
+);
+
+export const reviewReports = pgTable(
+  "review_reports",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    clinicSlug: text("clinic_slug").notNull(),
+    reason: text("reason").notNull(),
+    details: text("details"),
+    contact: text("contact"),
+    status: text("status").notNull().default("open"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantCreatedIdx: index("idx_review_reports_tenant_created_at").on(table.tenantId, table.createdAt),
+    statusIdx: index("idx_review_reports_status").on(table.status),
   }),
 );
 

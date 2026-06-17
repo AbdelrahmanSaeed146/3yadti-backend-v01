@@ -1,7 +1,17 @@
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 
 import type { Db } from "../db/client.js";
-import { availabilityRules, branches, clinicMemberships, doctors, doctorServices, services, tenants } from "../db/schema.js";
+import {
+  availabilityRules,
+  branches,
+  clinicMemberships,
+  doctors,
+  doctorServices,
+  publicClinicSlugs,
+  publicDoctorSlugs,
+  services,
+  tenants,
+} from "../db/schema.js";
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
 import {
@@ -163,6 +173,11 @@ export async function completeOnboarding(db: Db, userId: string, clinicId: strin
     await tx.update(tenants).set({ onboardingCompletedAt: new Date(), updatedAt: new Date() }).where(eq(tenants.id, clinicId));
     const tenantRows = await tx.select().from(tenants).where(eq(tenants.id, clinicId)).limit(1);
     const tenant = tenantRows[0]!;
+    await tx
+      .insert(publicClinicSlugs)
+      .values({ slug: tenant.slug, tenantId: clinicId, isListed: true })
+      .onConflictDoUpdate({ target: publicClinicSlugs.slug, set: { tenantId: clinicId, isListed: true, updatedAt: new Date() } });
+    await tx.update(publicDoctorSlugs).set({ isListed: true, updatedAt: new Date() }).where(eq(publicDoctorSlugs.tenantId, clinicId));
     const specialties = await clinicSpecialtyRows(tx, clinicId);
 
     return {
@@ -217,6 +232,7 @@ export async function createDoctor(db: Db, userId: string, clinicId: string, inp
         .values({ slug: input.slug, displayName: input.displayName, specialty: specialty ?? "", bio: input.bio, tenantId: clinicId })
         .returning();
       const insertedDoctor = insertedDoctors[0]!;
+      await tx.insert(publicDoctorSlugs).values({ doctorId: insertedDoctor.id, tenantId: clinicId, slug: insertedDoctor.slug, isListed: false });
       const doctorSpecialties = await replaceDoctorSpecialties(tx, clinicId, insertedDoctor.id, {
         specialtySlugs: input.specialtySlugs,
         legacySpecialty: input.specialty,

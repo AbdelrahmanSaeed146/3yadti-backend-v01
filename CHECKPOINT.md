@@ -1,10 +1,10 @@
 # Backend Checkpoint
 
-Last updated: 2026-06-17
+Last updated: 2026-06-18
 
 ## 1. Current Goal
 
-Flow 1 operator authentication and clinic onboarding is implemented, deployed, and integrated with the operator frontend. Before starting Flow 2 Public Discovery Pages, we corrected the business model around multi-specialty clinics, doctors, branches, memberships, and branch-aware availability.
+Flow 1 operator authentication and clinic onboarding is implemented, deployed, and integrated with the operator frontend. The multi-specialty clinic/doctor model is in place. Flow 2 Public Discovery Pages is now implemented locally for backend APIs and the consumer frontend integration, pending commit/push/deploy.
 
 This checkpoint is the handover state for continuing backend implementation without re-discovering the context.
 
@@ -104,7 +104,7 @@ Operator frontend testing/support fixes included in the same frontend checkpoint
 - Patient payment collection is not part of the MVP.
 - Deep booking, today, queue, patient, reports, audit, and billing data flows are not part of Flow 1.
 - Full invite/practitioner acceptance/login workflow remains incomplete unless addressed in a later team/settings slice.
-- Public discovery pages are not implemented yet; they are the next major flow.
+- Flow 2 Public Discovery Pages are implemented locally for clinic page, doctor page, availability summary, and clinic report intake.
 - Generated OpenAPI client is still not in use by the frontend. The current integration uses a small handwritten client and must eventually be replaced by generated client output to reduce drift.
 
 ## 7. Validation Done
@@ -135,12 +135,45 @@ Live multi-specialty scenario tested:
 - Created branch, service, doctor-service mapping, and branch-aware availability.
 - Completed onboarding successfully.
 
-## 8. Next Step
+## 8. Current Flow 2 State
+
+Implemented in this slice:
+
+- `GET /v1/public/clinics/{slug}` returns public clinic data from real tenant/onboarding storage.
+- `GET /v1/public/clinics/{slug}/availability-summary` returns branch-aware weekly availability summaries from configured availability rules.
+- `GET /v1/public/doctors/{slug}` returns public doctor profile data with clinic choices.
+- `POST /v1/public/clinic-reports` accepts no-login clinic reports.
+- Public lookup uses `public_clinic_slugs` and `public_doctor_slugs` so RLS tenant reads stay scoped.
+- Consumer routes `/c/[slug]` and `/dr/[slug]` now fetch public API data server-side.
+- The public clinic report dialog submits to the backend.
+- `/c/[slug]` and `/dr/[slug]` emit data-driven metadata and JSON-LD.
+- Consumer app now serves `robots.txt`, `sitemap.xml`, and `llms.txt`.
+- Frontend `.env.example` documents `API_BASE_URL`, `NEXT_PUBLIC_API_BASE_URL`, `NEXT_PUBLIC_OPERATOR_URL`, and `NEXT_PUBLIC_SITE_URL`.
+
+Validation done for Flow 2:
+
+- Backend `npm run typecheck` passed.
+- Backend `railway run --service api npm run db:migrate` applied `0007_public_discovery.sql`.
+- Backend focused public discovery tests passed: 1 file, 5 tests.
+- Backend full tests passed: 7 files, 20 tests.
+- Backend `npm run build` passed.
+- Consumer frontend `npm run lint` passed.
+- Consumer frontend `npm run build` passed.
+- Local browser smoke passed for `/c/{slug}`, clinic report submission, `/dr/{slug}`, page JSON-LD, `robots.txt`, and `llms.txt` using a temporary public clinic created through the real onboarding API.
+
+Known Flow 2 limitations:
+
+- Reviews are modeled and returned, but real booking-linked review creation belongs to later patient self-service/review flows.
+- Public availability summary is based on weekly availability rules only. Real slot conflicts, holds, vacations, and waitlist availability belong to Flow 3 and later scheduling slices.
+- License fields are not yet in the backend doctor schema; the frontend currently displays a placeholder until that data is added.
+- Announcement/about/logo/cover/map coordinates are not yet editable backend fields; the frontend maps available branch/profile data only.
+
+## 9. Next Step
 
 Next implementation step:
 
 ```text
-Flow 2 - Public Discovery Pages
+Deploy/push Flow 2, then start Flow 3 - Patient Booking Funnel
 ```
 
-Start Flow 2 only after confirming the multi-specialty/business model fix is complete, tested, committed, and pushed. Flow 2 should use the normalized specialty model and derive public clinic specialty filters from active doctors/services rather than relying only on manual clinic profile specialty selections.
+Start Flow 3 only after Flow 2 is committed, pushed, deployed, and the live `/v1/public/clinics/{slug}` and `/v1/public/doctors/{slug}` smoke checks pass.
