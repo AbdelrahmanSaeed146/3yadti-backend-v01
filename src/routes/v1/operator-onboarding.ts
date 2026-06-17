@@ -5,6 +5,7 @@ import { normalizePhoneToE164 } from "../../auth/phone.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
 import {
+  completeOnboarding,
   createBranch,
   createDoctor,
   createService,
@@ -16,6 +17,9 @@ import {
   onboardingStatus,
   replaceAvailabilityRules,
   replaceDoctorServices,
+  replacePaymentMethods,
+  updateClinicProfile,
+  updateSubscriptionSelection,
 } from "../../operator/onboarding.js";
 
 type OperatorOnboardingRouteOptions = {
@@ -27,6 +31,7 @@ const IdParamsSchema = z.object({ clinic_id: z.string().uuid() });
 const DoctorParamsSchema = IdParamsSchema.extend({ doctor_id: z.string().uuid() });
 const DurationSchema = z.union([z.literal(10), z.literal(15), z.literal(20), z.literal(30), z.literal(60)]);
 const TimeSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+const PackageKeySchema = z.enum(["free", "starter", "pro", "premium"]);
 const SlugSchema = z
   .string()
   .min(2)
@@ -95,6 +100,18 @@ const AvailabilityRuleSchema = z.object({
   slot_duration_minutes: z.number(),
   status: z.string(),
 });
+const ClinicSetupSchema = z.object({
+  tenant_id: z.string().uuid(),
+  slug: z.string(),
+  display_name: z.string(),
+  specialty: z.string().nullable(),
+  contact_phone_e164: z.string().nullable(),
+  payment_methods: z.array(z.object({ kind: z.string(), enabled: z.boolean(), detail: z.string().optional() })),
+  package_key: PackageKeySchema,
+  promo_code: z.string().nullable(),
+  card_on_file: z.boolean(),
+  onboarding_completed_at: z.string().datetime().nullable(),
+});
 
 const CreateBranchSchema = z.object({
   name: z.string().trim().min(2).max(120),
@@ -102,6 +119,24 @@ const CreateBranchSchema = z.object({
   address_line: z.string().trim().min(3).max(240),
   phone: OptionalPhoneSchema,
   is_primary: z.boolean().optional().default(false),
+});
+const UpdateClinicProfileSchema = z.object({
+  display_name: z.string().trim().min(2).max(120),
+  specialty: z.string().trim().min(2).max(120).optional(),
+  contact_phone: OptionalPhoneSchema,
+});
+const PaymentMethodSchema = z.object({
+  kind: z.enum(["cash", "card", "instapay", "fawry", "vodafone_cash", "orange_cash", "we_pay", "meeza", "paymob", "bank", "other"]),
+  enabled: z.boolean(),
+  detail: z.string().trim().max(160).optional(),
+});
+const ReplacePaymentMethodsSchema = z.object({
+  methods: z.array(PaymentMethodSchema).max(12),
+});
+const SubscriptionSelectionSchema = z.object({
+  package_key: PackageKeySchema,
+  promo_code: z.string().trim().max(40).optional(),
+  card_on_file: z.boolean().optional().default(false),
 });
 const CreateDoctorSchema = z.object({
   slug: SlugSchema,
@@ -132,6 +167,7 @@ const AvailabilityInputSchema = z.object({
 });
 const OnboardingStatusSchema = z.object({
   clinic_id: z.string().uuid(),
+  clinic: ClinicSetupSchema,
   is_complete: z.boolean(),
   missing_steps: z.array(z.string()),
   counts: z.object({
@@ -149,6 +185,34 @@ const getOnboardingRoute = createRoute({
   tags: ["operator-onboarding"],
   request: { params: IdParamsSchema },
   responses: { 200: { description: "Clinic onboarding status", content: { "application/json": { schema: z.object({ onboarding: OnboardingStatusSchema }) } } } },
+});
+const updateClinicProfileRoute = createRoute({
+  method: "patch",
+  path: "/operator/clinics/{clinic_id}/profile",
+  tags: ["operator-onboarding"],
+  request: { params: IdParamsSchema, body: { content: { "application/json": { schema: UpdateClinicProfileSchema } } } },
+  responses: { 200: { description: "Clinic setup profile updated", content: { "application/json": { schema: z.object({ clinic: ClinicSetupSchema }) } } } },
+});
+const replacePaymentMethodsRoute = createRoute({
+  method: "put",
+  path: "/operator/clinics/{clinic_id}/payment-methods",
+  tags: ["operator-onboarding"],
+  request: { params: IdParamsSchema, body: { content: { "application/json": { schema: ReplacePaymentMethodsSchema } } } },
+  responses: { 200: { description: "Clinic display payment methods saved", content: { "application/json": { schema: z.object({ clinic: ClinicSetupSchema }) } } } },
+});
+const updateSubscriptionSelectionRoute = createRoute({
+  method: "put",
+  path: "/operator/clinics/{clinic_id}/subscription-selection",
+  tags: ["operator-onboarding"],
+  request: { params: IdParamsSchema, body: { content: { "application/json": { schema: SubscriptionSelectionSchema } } } },
+  responses: { 200: { description: "Onboarding subscription selection saved", content: { "application/json": { schema: z.object({ clinic: ClinicSetupSchema }) } } } },
+});
+const completeOnboardingRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/onboarding:complete",
+  tags: ["operator-onboarding"],
+  request: { params: IdParamsSchema },
+  responses: { 200: { description: "Clinic onboarding marked complete after hard gates pass", content: { "application/json": { schema: z.object({ onboarding: OnboardingStatusSchema }) } } } },
 });
 const listBranchesRoute = createRoute({
   method: "get",
@@ -225,6 +289,10 @@ export function createOperatorOnboardingRoute(options: OperatorOnboardingRouteOp
   const route = new OpenAPIHono();
 
   registerGetOnboarding(route, options);
+  registerClinicProfile(route, options);
+  registerPaymentMethods(route, options);
+  registerSubscriptionSelection(route, options);
+  registerCompleteOnboarding(route, options);
   registerBranches(route, options);
   registerDoctors(route, options);
   registerServices(route, options);
@@ -232,6 +300,61 @@ export function createOperatorOnboardingRoute(options: OperatorOnboardingRouteOp
   registerAvailability(route, options);
 
   return route;
+}
+
+function registerClinicProfile(route: OpenAPIHono, options: OperatorOnboardingRouteOptions) {
+  route.openapi(updateClinicProfileRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const clinic = await updateClinicProfile(options.db, account.user.id, params.clinic_id, withoutUndefined({
+      displayName: payload.display_name,
+      specialty: payload.specialty,
+      contactPhoneE164: payload.contact_phone,
+    }));
+
+    return context.json({ clinic: clinicResponse(clinic) });
+  });
+}
+
+function registerPaymentMethods(route: OpenAPIHono, options: OperatorOnboardingRouteOptions) {
+  route.openapi(replacePaymentMethodsRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const clinic = await replacePaymentMethods(
+      options.db,
+      account.user.id,
+      params.clinic_id,
+      payload.methods.map((method) => withoutUndefined(method)),
+    );
+
+    return context.json({ clinic: clinicResponse(clinic) });
+  });
+}
+
+function registerSubscriptionSelection(route: OpenAPIHono, options: OperatorOnboardingRouteOptions) {
+  route.openapi(updateSubscriptionSelectionRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const clinic = await updateSubscriptionSelection(options.db, account.user.id, params.clinic_id, withoutUndefined({
+      packageKey: payload.package_key,
+      promoCode: payload.promo_code,
+      cardOnFile: payload.card_on_file,
+    }));
+
+    return context.json({ clinic: clinicResponse(clinic) });
+  });
+}
+
+function registerCompleteOnboarding(route: OpenAPIHono, options: OperatorOnboardingRouteOptions) {
+  route.openapi(completeOnboardingRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const status = await completeOnboarding(options.db, account.user.id, params.clinic_id);
+    return context.json({ onboarding: onboardingResponse(status) });
+  });
 }
 
 function registerGetOnboarding(route: OpenAPIHono, options: OperatorOnboardingRouteOptions) {
@@ -380,6 +503,18 @@ function withoutUndefined<T extends Record<string, unknown>>(record: T) {
 function onboardingResponse(status: Awaited<ReturnType<typeof onboardingStatus>>) {
   return {
     clinic_id: status.clinicId,
+    clinic: {
+      tenant_id: status.clinicId,
+      slug: status.slug,
+      display_name: status.displayName,
+      specialty: status.specialty,
+      contact_phone_e164: status.contactPhoneE164,
+      payment_methods: paymentMethodsResponse(status.paymentMethods),
+      package_key: packageKeyResponse(status.packageKey),
+      promo_code: status.promoCode,
+      card_on_file: status.cardOnFile,
+      onboarding_completed_at: status.onboardingCompletedAt?.toISOString() ?? null,
+    },
     is_complete: status.isComplete,
     missing_steps: status.missingSteps,
     counts: {
@@ -390,6 +525,45 @@ function onboardingResponse(status: Awaited<ReturnType<typeof onboardingStatus>>
       availability_rules: status.counts.availabilityRuleCount,
     },
   };
+}
+
+function clinicResponse(clinic: Awaited<ReturnType<typeof updateClinicProfile>>) {
+  return {
+    tenant_id: clinic.id,
+    slug: clinic.slug,
+    display_name: clinic.displayName,
+    specialty: clinic.specialty,
+    contact_phone_e164: clinic.contactPhoneE164,
+    payment_methods: paymentMethodsResponse(clinic.paymentMethods),
+    package_key: packageKeyResponse(clinic.packageKey),
+    promo_code: clinic.promoCode,
+    card_on_file: clinic.cardOnFile,
+    onboarding_completed_at: clinic.onboardingCompletedAt?.toISOString() ?? null,
+  };
+}
+
+function packageKeyResponse(packageKey: string) {
+  return PackageKeySchema.safeParse(packageKey).success ? (packageKey as "free" | "starter" | "pro" | "premium") : "free";
+}
+
+function paymentMethodsResponse(methods: unknown) {
+  if (!Array.isArray(methods)) {
+    return [];
+  }
+
+  return methods.filter(isPaymentMethod);
+}
+
+function isPaymentMethod(method: unknown): method is { kind: string; enabled: boolean; detail?: string } {
+  return (
+    typeof method === "object" &&
+    method !== null &&
+    "kind" in method &&
+    typeof method.kind === "string" &&
+    "enabled" in method &&
+    typeof method.enabled === "boolean" &&
+    (!("detail" in method) || typeof method.detail === "string")
+  );
 }
 
 function branchResponse(branch: Awaited<ReturnType<typeof listBranches>>[number]) {

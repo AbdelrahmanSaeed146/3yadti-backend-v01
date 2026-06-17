@@ -22,6 +22,13 @@ export const tenants = pgTable(
     status: text("status").notNull().default("active"),
     timezone: text("timezone").notNull().default("Africa/Cairo"),
     locale: text("locale").notNull().default("ar-EG"),
+    specialty: text("specialty"),
+    contactPhoneE164: text("contact_phone_e164"),
+    paymentMethods: jsonb("payment_methods").notNull().default([]),
+    packageKey: text("package_key").notNull().default("free"),
+    promoCode: text("promo_code"),
+    cardOnFile: boolean("card_on_file").notNull().default(false),
+    onboardingCompletedAt: timestamp("onboarding_completed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     archivedAt: timestamp("archived_at", { withTimezone: true }),
@@ -122,6 +129,26 @@ export const clinicMemberships = pgTable(
     tenantUserUnique: uniqueIndex("uq_clinic_memberships_tenant_user").on(table.tenantId, table.userId),
     tenantRoleIdx: index("idx_clinic_memberships_tenant_role").on(table.tenantId, table.roleKey),
     userIdx: index("idx_clinic_memberships_user_id").on(table.userId),
+  }),
+);
+
+export const userEmails = pgTable(
+  "user_emails",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    purpose: text("purpose").notNull().default("recovery"),
+    isPrimary: boolean("is_primary").notNull().default(true),
+    verifiedAt: timestamp("verified_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    userIdx: index("idx_user_emails_user_id").on(table.userId),
+    emailUnique: uniqueIndex("uq_user_emails_email").on(sql`lower(${table.email})`),
+    userPurposeUnique: uniqueIndex("uq_user_emails_user_purpose").on(table.userId, table.purpose),
   }),
 );
 
@@ -258,6 +285,26 @@ export const otpChallenges = pgTable(
   }),
 );
 
+export const emailChallenges = pgTable(
+  "email_challenges",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    purpose: text("purpose").notNull(),
+    email: text("email").notNull(),
+    codeHash: text("code_hash").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    lockoutCount: integer("lockout_count").notNull().default(0),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    lockedUntil: timestamp("locked_until", { withTimezone: true }),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    emailPurposeIdx: index("idx_email_challenges_email_purpose").on(table.email, table.purpose),
+    activeIdx: index("idx_email_challenges_active").on(table.email, table.expiresAt).where(sql`consumed_at IS NULL`),
+  }),
+);
+
 export const authSessions = pgTable(
   "auth_sessions",
   {
@@ -320,6 +367,7 @@ export const tenantsRelations = relations(tenants, ({ many }) => ({
 
 export const usersRelations = relations(users, ({ many }) => ({
   phones: many(userPhones),
+  emails: many(userEmails),
   memberships: many(clinicMemberships),
   sessions: many(authSessions),
 }));

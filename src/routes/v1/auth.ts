@@ -1,6 +1,6 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 
-import { authenticatedAccount, requestOtp, verifyOtp } from "../../auth/service.js";
+import { authenticatedAccount, registerOperator, requestOtp, requestRecoveryEmail, verifyOtp } from "../../auth/service.js";
 import { normalizeOtpCode, normalizePhoneToE164 } from "../../auth/phone.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
@@ -78,6 +78,32 @@ const OtpVerifyResponseSchema = AccountResponseSchema.extend({
   expires_at: z.string().datetime(),
 });
 
+const EmailSchema = z.string().trim().email().transform((email) => email.toLowerCase());
+
+const EmailRequestSchema = z.object({
+  email: EmailSchema,
+  surface: z.literal("operator"),
+  purpose: z.literal("operator_recovery"),
+});
+
+const EmailRequestResponseSchema = z.object({
+  challenge_id: z.string().uuid(),
+  email: z.string().email(),
+  expires_at: z.string().datetime(),
+  delivery: z.object({
+    mode: z.literal("ledger"),
+    dev_code: z.string().optional(),
+  }),
+});
+
+const OperatorRegisterSchema = z.object({
+  phone_challenge_id: z.string().uuid(),
+  phone_code: OtpCodeSchema,
+  recovery_email_challenge_id: z.string().uuid(),
+  recovery_email_code: OtpCodeSchema,
+  display_name: z.string().trim().min(2).max(120).optional(),
+});
+
 const requestOtpRoute = createRoute({
   method: "post",
   path: "/auth/otp/request",
@@ -120,6 +146,48 @@ const verifyOtpRoute = createRoute({
   },
 });
 
+const requestEmailRoute = createRoute({
+  method: "post",
+  path: "/auth/email/request",
+  tags: ["auth"],
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: EmailRequestSchema,
+        },
+      },
+    },
+  },
+  responses: {
+    201: {
+      description: "Recovery email verification challenge created",
+      content: { "application/json": { schema: EmailRequestResponseSchema } },
+    },
+  },
+});
+
+const registerOperatorRoute = createRoute({
+  method: "post",
+  path: "/auth/operator/register",
+  tags: ["auth"],
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: OperatorRegisterSchema,
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "Operator account registered and session issued",
+      content: { "application/json": { schema: OtpVerifyResponseSchema } },
+    },
+  },
+});
+
 const meRoute = createRoute({
   method: "get",
   path: "/me",
@@ -157,6 +225,30 @@ export function createAuthRoute(options: AuthRouteOptions) {
     return context.json(sessionResponse(session));
   });
 
+  route.openapi(requestEmailRoute, async (context) => {
+    const payload = context.req.valid("json");
+    const challenge = await requestRecoveryEmail(options.db, options.env, {
+      email: payload.email,
+      surface: payload.surface,
+      purpose: payload.purpose,
+    });
+
+    return context.json(emailChallengeResponse(challenge), 201);
+  });
+
+  route.openapi(registerOperatorRoute, async (context) => {
+    const payload = context.req.valid("json");
+    const session = await registerOperator(options.db, options.env, withoutUndefined({
+      phoneChallengeId: payload.phone_challenge_id,
+      phoneCode: payload.phone_code,
+      recoveryEmailChallengeId: payload.recovery_email_challenge_id,
+      recoveryEmailCode: payload.recovery_email_code,
+      displayName: payload.display_name,
+    }));
+
+    return context.json(sessionResponse(session));
+  });
+
   route.openapi(meRoute, async (context) => {
     const account = await authenticatedAccount(options.db, options.env, context.req.header("Authorization"));
 
@@ -172,6 +264,18 @@ export function createAuthRoute(options: AuthRouteOptions) {
 function otpChallengeResponse(challenge: Awaited<ReturnType<typeof requestOtp>>) {
   return {
     challenge_id: challenge.challengeId,
+    expires_at: challenge.expiresAt.toISOString(),
+    delivery: {
+      mode: challenge.delivery.mode,
+      ...(challenge.delivery.devCode ? { dev_code: challenge.delivery.devCode } : {}),
+    },
+  };
+}
+
+function emailChallengeResponse(challenge: Awaited<ReturnType<typeof requestRecoveryEmail>>) {
+  return {
+    challenge_id: challenge.challengeId,
+    email: challenge.email,
     expires_at: challenge.expiresAt.toISOString(),
     delivery: {
       mode: challenge.delivery.mode,
@@ -207,4 +311,10 @@ export function membershipResponse(memberships: Awaited<ReturnType<typeof authen
     role_key: membership.roleKey,
     status: membership.status,
   }));
+}
+
+function withoutUndefined<T extends Record<string, unknown>>(record: T) {
+  return Object.fromEntries(Object.entries(record).filter(([, property]) => property !== undefined)) as {
+    [Key in keyof T as undefined extends T[Key] ? Key : Key]: Exclude<T[Key], undefined>;
+  };
 }

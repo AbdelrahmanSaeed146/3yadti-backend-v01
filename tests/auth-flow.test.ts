@@ -20,7 +20,10 @@ describeWithDb("operator auth flow", () => {
   let tenantId = "";
 
   const phoneE164 = uniqueEgyptianPhone();
+  const registerPhoneE164 = uniqueEgyptianPhone();
   const localPhone = phoneE164.replace("+20", "0");
+  const registerLocalPhone = registerPhoneE164.replace("+20", "0");
+  const recoveryEmail = `owner-${randomUUID().slice(0, 8)}@example.test`;
   const clinicSlug = `flow-${randomUUID().slice(0, 8)}`;
 
   beforeAll(() => {
@@ -35,7 +38,7 @@ describeWithDb("operator auth flow", () => {
       await deleteTenant(pool, tenantId);
     }
 
-    await pool.query("delete from users where id in (select user_id from user_phones where phone_e164 = $1)", [phoneE164]);
+    await pool.query("delete from users where id in (select user_id from user_phones where phone_e164 = any($1::text[]))", [[phoneE164, registerPhoneE164]]);
     await pool.end();
   });
 
@@ -101,6 +104,55 @@ describeWithDb("operator auth flow", () => {
 
     expect((await app.request("/v1/auth/otp/verify", verifyRequest)).status).toBe(200);
     expect((await app.request("/v1/auth/otp/verify", verifyRequest)).status).toBe(401);
+  });
+
+  it("registers an operator only after phone and recovery email verification", async () => {
+    const phoneChallengeResponse = await app.request("/v1/auth/otp/request", {
+      method: "POST",
+      body: JSON.stringify({ phone: registerLocalPhone, surface: "operator", purpose: "operator_login" }),
+      headers: { "Content-Type": "application/json" },
+    });
+    const phoneChallenge = (await phoneChallengeResponse.json()) as { challenge_id: string };
+
+    const emailChallengeResponse = await app.request("/v1/auth/email/request", {
+      method: "POST",
+      body: JSON.stringify({ email: recoveryEmail, surface: "operator", purpose: "operator_recovery" }),
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(emailChallengeResponse.status).toBe(201);
+    const emailChallenge = (await emailChallengeResponse.json()) as { challenge_id: string; delivery: { dev_code?: string } };
+
+    if (env.NODE_ENV !== "production") {
+      expect(emailChallenge.delivery.dev_code).toBe(env.OTP_DEV_CODE);
+    }
+
+    const registerResponse = await app.request("/v1/auth/operator/register", {
+      method: "POST",
+      body: JSON.stringify({
+        phone_challenge_id: phoneChallenge.challenge_id,
+        phone_code: env.OTP_DEV_CODE,
+        recovery_email_challenge_id: emailChallenge.challenge_id,
+        recovery_email_code: env.OTP_DEV_CODE,
+        display_name: "Registered Owner",
+      }),
+      headers: { "Content-Type": "application/json" },
+    });
+
+    expect(registerResponse.status).toBe(200);
+    const session = (await registerResponse.json()) as { access_token: string; user: { phone_e164: string; display_name: string } };
+    expect(session.user).toMatchObject({ phone_e164: registerPhoneE164, display_name: "Registered Owner" });
+
+    const duplicateRegisterResponse = await app.request("/v1/auth/operator/register", {
+      method: "POST",
+      body: JSON.stringify({
+        phone_challenge_id: phoneChallenge.challenge_id,
+        phone_code: env.OTP_DEV_CODE,
+        recovery_email_challenge_id: emailChallenge.challenge_id,
+        recovery_email_code: env.OTP_DEV_CODE,
+      }),
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(duplicateRegisterResponse.status).toBe(401);
   });
 
   it("creates and lists an owner clinic shell", async () => {

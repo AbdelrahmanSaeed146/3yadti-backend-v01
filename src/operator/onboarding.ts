@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 
 import type { Db } from "../db/client.js";
-import { availabilityRules, branches, clinicMemberships, doctors, doctorServices, services } from "../db/schema.js";
+import { availabilityRules, branches, clinicMemberships, doctors, doctorServices, services, tenants } from "../db/schema.js";
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
 
@@ -13,6 +13,24 @@ export type CreateBranchInput = {
   addressLine: string;
   phoneE164?: string;
   isPrimary: boolean;
+};
+
+export type UpdateClinicProfileInput = {
+  displayName: string;
+  specialty?: string;
+  contactPhoneE164?: string;
+};
+
+export type PaymentMethodInput = {
+  kind: string;
+  enabled: boolean;
+  detail?: string;
+};
+
+export type SubscriptionSelectionInput = {
+  packageKey: "free" | "starter" | "pro" | "premium";
+  promoCode?: string;
+  cardOnFile: boolean;
 };
 
 export type CreateDoctorInput = {
@@ -45,10 +63,103 @@ export async function onboardingStatus(db: Db, userId: string, clinicId: string)
   return withSetupAccess(db, userId, clinicId, async (tx) => {
     const counts = await setupCounts(tx);
     const missingSteps = missingOnboardingSteps(counts);
+    const tenantRows = await tx.select().from(tenants).where(eq(tenants.id, clinicId)).limit(1);
+    const tenant = tenantRows[0]!;
 
     return {
       clinicId,
+      slug: tenant.slug,
+      displayName: tenant.displayName,
+      specialty: tenant.specialty,
+      contactPhoneE164: tenant.contactPhoneE164,
+      paymentMethods: tenant.paymentMethods,
+      packageKey: tenant.packageKey,
+      promoCode: tenant.promoCode,
+      cardOnFile: tenant.cardOnFile,
+      onboardingCompletedAt: tenant.onboardingCompletedAt,
       isComplete: missingSteps.length === 0,
+      missingSteps,
+      counts,
+    };
+  });
+}
+
+export async function updateClinicProfile(db: Db, userId: string, clinicId: string, input: UpdateClinicProfileInput) {
+  return withSetupAccess(db, userId, clinicId, async (tx) => {
+    const tenantRows = await tx
+      .update(tenants)
+      .set({
+        displayName: input.displayName,
+        specialty: input.specialty,
+        contactPhoneE164: input.contactPhoneE164,
+        updatedAt: new Date(),
+      })
+      .where(eq(tenants.id, clinicId))
+      .returning();
+
+    return tenantRows[0]!;
+  });
+}
+
+export async function replacePaymentMethods(db: Db, userId: string, clinicId: string, methods: PaymentMethodInput[]) {
+  return withSetupAccess(db, userId, clinicId, async (tx) => {
+    const tenantRows = await tx
+      .update(tenants)
+      .set({ paymentMethods: methods, updatedAt: new Date() })
+      .where(eq(tenants.id, clinicId))
+      .returning();
+
+    return tenantRows[0]!;
+  });
+}
+
+export async function updateSubscriptionSelection(db: Db, userId: string, clinicId: string, input: SubscriptionSelectionInput) {
+  return withSetupAccess(db, userId, clinicId, async (tx) => {
+    const tenantRows = await tx
+      .update(tenants)
+      .set({
+        packageKey: input.packageKey,
+        promoCode: input.promoCode,
+        cardOnFile: input.cardOnFile,
+        updatedAt: new Date(),
+      })
+      .where(eq(tenants.id, clinicId))
+      .returning();
+
+    return tenantRows[0]!;
+  });
+}
+
+export async function completeOnboarding(db: Db, userId: string, clinicId: string) {
+  return withSetupAccess(db, userId, clinicId, async (tx) => {
+    const counts = await setupCounts(tx);
+    const missingSteps = missingOnboardingSteps(counts);
+
+    if (missingSteps.length > 0) {
+      throw new ApiError(
+        422,
+        "validation_error",
+        "Onboarding hard gates are not complete",
+        missingSteps.map((step) => ({ field: "missing_steps", reason: step })),
+      );
+    }
+
+    await tx.update(tenants).set({ onboardingCompletedAt: new Date(), updatedAt: new Date() }).where(eq(tenants.id, clinicId));
+    const tenantRows = await tx.select().from(tenants).where(eq(tenants.id, clinicId)).limit(1);
+    const tenant = tenantRows[0]!;
+
+    return {
+      clinicId,
+      slug: tenant.slug,
+      displayName: tenant.displayName,
+      specialty: tenant.specialty,
+      contactPhoneE164: tenant.contactPhoneE164,
+      paymentMethods: tenant.paymentMethods,
+      packageKey: tenant.packageKey,
+      promoCode: tenant.promoCode,
+      cardOnFile: tenant.cardOnFile,
+      onboardingCompletedAt: tenant.onboardingCompletedAt,
+      isComplete: true,
       missingSteps,
       counts,
     };

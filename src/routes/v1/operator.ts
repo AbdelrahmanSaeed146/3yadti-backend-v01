@@ -1,6 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 
 import { authenticatedAccount, createOperatorClinic, listOperatorClinics } from "../../auth/service.js";
+import { normalizePhoneToE164 } from "../../auth/phone.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
 import { accountUser, membershipResponse } from "./auth.js";
@@ -42,6 +43,24 @@ const ClinicListResponseSchema = z.object({
 const CreateClinicSchema = z.object({
   display_name: z.string().trim().min(2).max(120),
   slug: SlugSchema,
+  specialty: z.string().trim().min(2).max(120).optional(),
+  contact_phone: z
+    .string()
+    .optional()
+    .transform((rawPhone, context) => {
+      if (!rawPhone) {
+        return undefined;
+      }
+
+      const phoneE164 = normalizePhoneToE164(rawPhone);
+
+      if (!phoneE164) {
+        context.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid phone number" });
+        return z.NEVER;
+      }
+
+      return phoneE164;
+    }),
 });
 
 const getAccountRoute = createRoute({
@@ -111,16 +130,24 @@ export function createOperatorRoute(options: OperatorRouteOptions) {
   route.openapi(createClinicRoute, async (context) => {
     const account = await authenticatedAccount(options.db, options.env, context.req.header("Authorization"), "operator");
     const payload = context.req.valid("json");
-    const clinic = await createOperatorClinic(options.db, {
+    const clinic = await createOperatorClinic(options.db, withoutUndefined({
       userId: account.user.id,
       displayName: payload.display_name,
       slug: payload.slug,
-    });
+      specialty: payload.specialty,
+      contactPhoneE164: payload.contact_phone,
+    }));
 
     return context.json({ clinic: createdClinicResponse(clinic) }, 201);
   });
 
   return route;
+}
+
+function withoutUndefined<T extends Record<string, unknown>>(record: T) {
+  return Object.fromEntries(Object.entries(record).filter(([, property]) => property !== undefined)) as {
+    [Key in keyof T as undefined extends T[Key] ? Key : Key]: Exclude<T[Key], undefined>;
+  };
 }
 
 function createdClinicResponse(clinic: Awaited<ReturnType<typeof createOperatorClinic>>) {

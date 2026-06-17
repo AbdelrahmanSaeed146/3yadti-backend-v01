@@ -43,6 +43,21 @@ describeWithDb("operator onboarding flow", () => {
   });
 
   it("tracks onboarding gaps until the clinic has branch, doctor, service mapping, and availability", async () => {
+    await expect(updateProfile(ownerToken, tenantId)).resolves.toMatchObject({
+      clinic: {
+        tenant_id: tenantId,
+        display_name: "Setup Clinic Updated",
+        specialty: "Dermatology",
+        contact_phone_e164: "+201000000000",
+      },
+    });
+    await expect(savePaymentMethods(ownerToken, tenantId)).resolves.toMatchObject({
+      clinic: { payment_methods: [{ kind: "cash", enabled: true }] },
+    });
+    await expect(saveSubscription(ownerToken, tenantId)).resolves.toMatchObject({
+      clinic: { package_key: "pro", promo_code: "FOUNDING100", card_on_file: true },
+    });
+
     const initialStatus = await getOnboarding(ownerToken, tenantId);
 
     expect(initialStatus.onboarding).toMatchObject({
@@ -78,6 +93,17 @@ describeWithDb("operator onboarding flow", () => {
         services: 1,
         doctor_services: 1,
         availability_rules: 1,
+      },
+    });
+
+    await expect(completeOnboarding(ownerToken, tenantId)).resolves.toMatchObject({
+      onboarding: {
+        is_complete: true,
+        clinic: {
+          tenant_id: tenantId,
+          package_key: "pro",
+          onboarding_completed_at: expect.any(String),
+        },
       },
     });
   }, 20_000);
@@ -128,7 +154,61 @@ describeWithDb("operator onboarding flow", () => {
     });
 
     expect(response.status).toBe(200);
-    return response.json() as Promise<{ onboarding: { is_complete: boolean; missing_steps: string[]; counts: Record<string, number> } }>;
+    return response.json() as Promise<{
+      onboarding: {
+        is_complete: boolean;
+        missing_steps: string[];
+        counts: Record<string, number>;
+        clinic?: Record<string, unknown>;
+      };
+    }>;
+  }
+
+  async function updateProfile(accessToken: string, clinicId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/profile`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        display_name: "Setup Clinic Updated",
+        specialty: "Dermatology",
+        contact_phone: "01000000000",
+      }),
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  async function savePaymentMethods(accessToken: string, clinicId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/payment-methods`, {
+      method: "PUT",
+      body: JSON.stringify({ methods: [{ kind: "cash", enabled: true }] }),
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  async function saveSubscription(accessToken: string, clinicId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/subscription-selection`, {
+      method: "PUT",
+      body: JSON.stringify({ package_key: "pro", promo_code: "FOUNDING100", card_on_file: true }),
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  async function completeOnboarding(accessToken: string, clinicId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/onboarding:complete`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
   }
 
   async function createBranch(accessToken: string, clinicId: string) {
