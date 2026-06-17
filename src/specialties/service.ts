@@ -1,6 +1,6 @@
-import { asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 
-import { clinicSpecialties, doctorSpecialties, doctors, specialties } from "../db/schema.js";
+import { doctorSpecialties, doctors, specialties } from "../db/schema.js";
 import type { DbTransaction } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
 
@@ -15,18 +15,6 @@ export function specialtySlugsFromInput(input: SpecialtyInput) {
   const rawSlugs = input.specialtySlugs?.length ? input.specialtySlugs : input.legacySpecialty ? [input.legacySpecialty] : [];
 
   return [...new Set(rawSlugs.map((slug) => normalizeSpecialtySlug(slug)).filter((slug): slug is string => Boolean(slug)))];
-}
-
-export async function replaceClinicSpecialties(tx: DbTransaction, tenantId: string, input: SpecialtyInput) {
-  const specialtyRows = await resolveSpecialties(tx, specialtySlugsFromInput(input));
-
-  await tx.delete(clinicSpecialties).where(eq(clinicSpecialties.tenantId, tenantId));
-
-  if (specialtyRows.length > 0) {
-    await tx.insert(clinicSpecialties).values(specialtyRows.map((specialty) => ({ tenantId, specialtyId: specialty.id })));
-  }
-
-  return specialtyRows;
 }
 
 export async function replaceDoctorSpecialties(
@@ -63,8 +51,8 @@ export async function replaceDoctorSpecialties(
   return { primary, specialties: specialtyRows };
 }
 
-export async function clinicSpecialtyRows(tx: DbTransaction, tenantId: string) {
-  return tx
+export async function activeDoctorSpecialtyRows(tx: DbTransaction, tenantId: string) {
+  const rows = await tx
     .select({
       id: specialties.id,
       slug: specialties.slug,
@@ -74,10 +62,19 @@ export async function clinicSpecialtyRows(tx: DbTransaction, tenantId: string) {
       sortOrder: specialties.sortOrder,
       createdAt: specialties.createdAt,
     })
-    .from(clinicSpecialties)
-    .innerJoin(specialties, eq(specialties.id, clinicSpecialties.specialtyId))
-    .where(eq(clinicSpecialties.tenantId, tenantId))
+    .from(doctorSpecialties)
+    .innerJoin(doctors, eq(doctors.id, doctorSpecialties.doctorId))
+    .innerJoin(specialties, eq(specialties.id, doctorSpecialties.specialtyId))
+    .where(and(eq(doctorSpecialties.tenantId, tenantId), eq(doctors.status, "active"), eq(specialties.isActive, true)))
     .orderBy(asc(specialties.sortOrder), asc(specialties.nameEn));
+
+  const bySlug = new Map<string, SpecialtyRow>();
+
+  for (const specialty of rows) {
+    bySlug.set(specialty.slug, specialty);
+  }
+
+  return [...bySlug.values()];
 }
 
 export async function doctorSpecialtyRows(tx: DbTransaction, doctorIds: string[]) {

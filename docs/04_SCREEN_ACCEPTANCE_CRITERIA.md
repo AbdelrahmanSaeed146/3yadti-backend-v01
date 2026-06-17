@@ -39,7 +39,8 @@ Given an active clinic slug, when the page loads, then it shows clinic profile, 
 
 Acceptance:
 - Public response includes only active public doctors/services.
-- Specialty filtering is derived from active doctors and their specialties.
+- Specialty filtering is derived from active doctors, their active specialties, and active service mappings.
+- Manual clinic profile specialties never appear unless at least one active service-backed doctor has that specialty.
 - Draft, suspended, archived, or unlisted clinics return `404`.
 - Report clinic creates a report without login.
 - Empty doctors/services/reviews states render from explicit empty API arrays.
@@ -181,7 +182,9 @@ Given new owner registers, when onboarding completes, then a tenant is ready for
 
 Acceptance:
 - Onboarding cannot complete without doctor, service, and hours.
-- Clinic profile supports one or more platform specialties; each created doctor has a clear primary specialty.
+- Clinic profile does not manually select specialties; each created doctor has a clear primary specialty.
+- Owner-as-doctor onboarding creates/links the owner as the first practitioner and uses that doctor's primary specialty.
+- Medical center specialties appear from active doctors and disappear when the last active doctor/service for that specialty is removed.
 - Doctor invite creates loginable account.
 - Service price is required.
 - Payment methods are saved as display-only.

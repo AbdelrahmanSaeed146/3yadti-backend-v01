@@ -4,7 +4,7 @@ Last updated: 2026-06-18
 
 ## 1. Current Goal
 
-Flow 1 operator authentication and clinic onboarding is implemented, deployed, and integrated with the operator frontend. The multi-specialty clinic/doctor model is in place. Flow 2 Public Discovery Pages is now implemented locally for backend APIs and the consumer frontend integration, pending commit/push/deploy.
+Flow 1 operator authentication and clinic onboarding is implemented, deployed, and integrated with the operator frontend. Flow 2 Public Discovery Pages is implemented, deployed, and integrated with the consumer frontend. Before starting Flow 3, we corrected the core specialty business rule so clinic specialties are derived from active doctors/services instead of manual clinic profile selections.
 
 This checkpoint is the handover state for continuing backend implementation without re-discovering the context.
 
@@ -14,13 +14,17 @@ This checkpoint is the handover state for continuing backend implementation with
 - One clinic can have many members.
 - One clinic can have many branches.
 - One clinic can have many doctors.
-- One clinic can have many specialties.
+- One clinic can expose many public specialties, but the clinic specialty list is not manually maintained.
 - One doctor can own one or more clinics.
 - One doctor can also be invited to work in other clinics.
 - A doctor can have different roles in different clinics.
 - A doctor can work in one or more branches inside a clinic.
 - Availability must be branch-aware.
-- Public specialties should be derived from active doctors/services, not only from a manual clinic field.
+- Public specialties must be derived from active doctors/practitioners, their active specialties, and active service mappings.
+- A solo doctor private clinic should create/link the owner as the clinic doctor/practitioner.
+- For a solo doctor private clinic, the selected primary specialty belongs to the owner doctor; public clinic specialties come from that doctor.
+- For medical centers, every doctor has a primary specialty, and clinic public filters update automatically as doctors are added, removed, or deactivated.
+- Manual clinic specialty selections must not be treated as source of truth.
 - The clinic switcher must show every clinic the logged-in user can access, whether the user owns it or was invited to work there.
 
 ## 3. What Was Already Completed
@@ -36,23 +40,25 @@ This checkpoint is the handover state for continuing backend implementation with
 
 Latest pushed commits at this checkpoint:
 
-- Backend repo: `c34d041` - `feat: support multi-specialty onboarding`
-- Operator frontend repo: `78030ff` - `feat: support multi-specialty onboarding`
-- Umbrella repo pointer update: `7f58107` - `chore: update multi-specialty flow pointers`
+- Backend repo: `000bb86` - `feat: add public discovery flow`
+- Consumer frontend repo: `9a15422` - `feat: integrate public discovery pages`
+- Umbrella repo pointer update: `1f3c095` - `chore: update flow 2 public discovery pointers`
 
 ## 4. What Is Being Changed Now
 
-The active correction replaced the shallow single-specialty model with a normalized specialty model that respects the agreed clinic/doctor/branch/membership business model.
+The active correction replaces manual clinic specialty selection with doctor-derived specialty projection.
 
 Implemented changes:
 
 - Added/supports `specialties`.
-- Added/supports `clinic_specialties`.
+- Keeps legacy `clinic_specialties` as a non-source table, but clears existing rows and removes runtime write grants.
 - Added/supports `doctor_specialties`.
 - Added doctor primary specialty via `doctors.primary_specialty_id`.
-- Updated clinic creation/profile APIs to accept `specialty_slugs[]`.
-- Updated clinic onboarding to support multiple clinic specialties.
-- Updated doctor creation/onboarding to support each doctor's primary specialty and specialty list.
+- Updated clinic creation/profile APIs so they no longer accept manual `specialty_slugs[]`.
+- Updated clinic onboarding so Step 1 collects clinic shell/contact only.
+- Updated owner-as-doctor creation to link the current owner user to the created doctor row.
+- Updated doctor creation/onboarding so each doctor carries the specialty source of truth through `primary_specialty_slug` and optional `specialty_slugs[]`.
+- Updated public discovery so clinic specialty filters include only active doctors with active service mappings.
 - Kept branch-aware availability intact through `availability_rules.branch_id`.
 - Kept old single `specialty` response fields as compatibility shims while adding the correct `specialties[]` and `primary_specialty` fields.
 
@@ -61,6 +67,7 @@ Implemented changes:
 Backend database and migrations:
 
 - `migrations/0006_multi_specialty_model.sql`
+- `migrations/0008_doctor_derived_specialties.sql`
 - `migrations/meta/_journal.json`
 
 Backend models/entities:
@@ -78,6 +85,7 @@ Backend API/service contracts:
 Backend tests:
 
 - `tests/operator-onboarding.test.ts`
+- `tests/public-discovery.test.ts`
 
 Backend docs:
 
@@ -104,6 +112,7 @@ Operator frontend testing/support fixes included in the same frontend checkpoint
 - Patient payment collection is not part of the MVP.
 - Deep booking, today, queue, patient, reports, audit, and billing data flows are not part of Flow 1.
 - Full invite/practitioner acceptance/login workflow remains incomplete unless addressed in a later team/settings slice.
+- Real doctor invite acceptance/profile completion remains a later team/settings slice; current onboarding can create doctors and owner-as-doctor records directly.
 - Flow 2 Public Discovery Pages are implemented locally for clinic page, doctor page, availability summary, and clinic report intake.
 - Generated OpenAPI client is still not in use by the frontend. The current integration uses a small handwritten client and must eventually be replaced by generated client output to reduce drift.
 
@@ -112,28 +121,31 @@ Operator frontend testing/support fixes included in the same frontend checkpoint
 Backend:
 
 - `npm run typecheck` passed locally.
-- `railway run --service api npm run db:migrate` applied migration `0006_multi_specialty_model.sql`.
-- `railway run --service api npm test` passed: 6 test files, 15 tests.
+- `railway run --service api npm run db:migrate` applied migrations through `0008_doctor_derived_specialties.sql`.
+- `railway run --service api npx vitest run tests/operator-onboarding.test.ts tests/public-discovery.test.ts` passed: 2 test files, 8 tests.
+- `railway run --service api npm test` passed: 7 test files, 21 tests.
 - `npm run build` passed locally.
 - Railway deployment `d53593d5-add6-4697-bfe4-60f70ca9897f` succeeded.
 - Live `/ready` returned `status: ready`.
-- Live `/openapi.json` includes `specialty_slugs`, `primary_specialty_slug`, and `specialties`.
+- Live `/openapi.json` includes public discovery endpoints and doctor specialty fields.
 
 Frontend:
 
 - `npm run lint` passed.
 - `npm run build` passed.
 - Local app responded at `http://localhost:3000`.
-- Browser smoke test confirmed onboarding renders multi-specialty clinic chips with no console errors.
+- Browser smoke test confirmed onboarding and public pages render with no console errors.
 
 Live multi-specialty scenario tested:
 
 - Registered a fresh operator via dev OTP.
-- Created a clinic with multiple specialties.
-- Updated clinic profile with `dermatology`, `dentistry`, and `pediatrics`.
-- Created a doctor with primary specialty `dentistry` and additional specialty `orthopedics`.
+- Created a clinic shell without manual clinic specialties.
+- Created an owner doctor with primary specialty `dentistry`.
 - Created branch, service, doctor-service mapping, and branch-aware availability.
 - Completed onboarding successfully.
+- Verified public clinic specialties derive from the active doctor/service mapping.
+- Verified adding a service-backed active doctor with `dermatology` adds `dermatology` to public filters.
+- Verified deactivating that doctor removes `dermatology` from public filters.
 
 ## 8. Current Flow 2 State
 
@@ -170,10 +182,10 @@ Known Flow 2 limitations:
 
 ## 9. Next Step
 
-Next implementation step:
+Next implementation step after this correction is tested, committed, pushed, migrated, and deployed:
 
 ```text
-Deploy/push Flow 2, then start Flow 3 - Patient Booking Funnel
+Flow 3 - Patient Booking Funnel
 ```
 
-Start Flow 3 only after Flow 2 is committed, pushed, deployed, and the live `/v1/public/clinics/{slug}` and `/v1/public/doctors/{slug}` smoke checks pass.
+Start Flow 3 only after this specialty-source correction is committed, pushed, deployed, and the live public clinic smoke check confirms doctor-derived specialty filters.

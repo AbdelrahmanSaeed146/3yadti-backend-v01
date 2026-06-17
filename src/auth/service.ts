@@ -7,7 +7,6 @@ import type { Db } from "../db/client.js";
 import { authSessions, clinicMemberships, emailChallenges, otpChallenges, publicClinicSlugs, tenants, userEmails, userPhones, users } from "../db/schema.js";
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
-import { replaceClinicSpecialties, specialtySlugsFromInput } from "../specialties/service.js";
 import { type AuthSurface, signSessionToken, tokenHash, verifySessionToken } from "./jwt.js";
 
 const otpTtlMilliseconds = 5 * 60 * 1000;
@@ -47,8 +46,6 @@ export type CreateOperatorClinicInput = {
   userId: string;
   displayName: string;
   slug: string;
-  specialty?: string;
-  specialtySlugs?: string[];
   contactPhoneE164?: string;
 };
 
@@ -241,11 +238,9 @@ async function insertOperatorClinic(db: Db, input: CreateOperatorClinicInput) {
       id: tenantId,
       slug: input.slug,
       displayName: input.displayName,
-      specialty: specialtySlugsFromInput({ specialtySlugs: input.specialtySlugs, legacySpecialty: input.specialty })[0],
       contactPhoneE164: input.contactPhoneE164,
     });
     await tx.insert(publicClinicSlugs).values({ slug: input.slug, tenantId, isListed: false });
-    await replaceClinicSpecialties(tx, tenantId, { specialtySlugs: input.specialtySlugs, legacySpecialty: input.specialty });
     await tx.insert(clinicMemberships).values({
       tenantId,
       userId: input.userId,

@@ -20,6 +20,7 @@ describeWithDb("public discovery flow", () => {
   let tenantId = "";
   let unlistedTenantId = "";
   let doctorSlug = "";
+  let serviceId = "";
   const ownerPhone = uniqueEgyptianPhone();
   const clinicSlug = `public-${randomUUID().slice(0, 8)}`;
   const unlistedClinicSlug = `draft-${randomUUID().slice(0, 8)}`;
@@ -38,7 +39,8 @@ describeWithDb("public discovery flow", () => {
     const doctor = await createDoctor(ownerToken, tenantId);
     doctorSlug = doctor.slug;
     const service = await createService(ownerToken, tenantId);
-    await mapDoctorServices(ownerToken, tenantId, doctor.id, service.id);
+    serviceId = service.id;
+    await mapDoctorServices(ownerToken, tenantId, doctor.id, serviceId);
     await replaceAvailability(ownerToken, tenantId, doctor.id, branch.id);
     await completeOnboarding(ownerToken, tenantId);
   }, 30_000);
@@ -72,15 +74,24 @@ describeWithDb("public discovery flow", () => {
       display_name: "Public Discovery Clinic",
       branches: [{ name: "Discovery Branch" }],
     });
-    expect(payload.clinic.specialties.map((specialty) => specialty.slug)).toEqual(
-      expect.arrayContaining(["dermatology", "dentistry", "orthopedics"]),
-    );
+    expect(payload.clinic.specialties.map((specialty) => specialty.slug)).toEqual(["dentistry"]);
     expect(payload.clinic.doctors).toHaveLength(1);
     expect(payload.clinic.doctors[0]).toMatchObject({
       slug: doctorSlug,
       primary_specialty: { slug: "dentistry" },
       services: [expect.objectContaining({ price_egp: 350 })],
     });
+  });
+
+  it("derives public specialty filters from active service-backed doctors only", async () => {
+    const dermatologist = await createDoctor(ownerToken, tenantId, "dermatology");
+    await mapDoctorServices(ownerToken, tenantId, dermatologist.id, serviceId);
+
+    await expect(publicSpecialtySlugs(clinicSlug)).resolves.toEqual(["dermatology", "dentistry"]);
+
+    await deactivateDoctor(pool, tenantId, dermatologist.id);
+
+    await expect(publicSpecialtySlugs(clinicSlug)).resolves.toEqual(["dentistry"]);
   });
 
   it("summarizes branch-aware availability and filters by specialty", async () => {
@@ -174,7 +185,6 @@ describeWithDb("public discovery flow", () => {
       method: "PATCH",
       body: JSON.stringify({
         display_name: "Public Discovery Clinic",
-        specialty_slugs: ["dermatology", "dentistry"],
         contact_phone: "01000000000",
       }),
       headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
@@ -195,15 +205,15 @@ describeWithDb("public discovery flow", () => {
     return payload.branch;
   }
 
-  async function createDoctor(accessToken: string, clinicId: string) {
+  async function createDoctor(accessToken: string, clinicId: string, primarySpecialtySlug = "dentistry") {
     const slug = `dr-public-${randomUUID().slice(0, 8)}`;
     const response = await app.request(`/v1/operator/clinics/${clinicId}/doctors`, {
       method: "POST",
       body: JSON.stringify({
         slug,
         display_name: "Dr Public",
-        primary_specialty_slug: "dentistry",
-        specialty_slugs: ["dentistry", "orthopedics"],
+        primary_specialty_slug: primarySpecialtySlug,
+        specialty_slugs: [primarySpecialtySlug],
       }),
       headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     });
@@ -255,6 +265,14 @@ describeWithDb("public discovery flow", () => {
 
     expect(response.status).toBe(200);
   }
+
+  async function publicSpecialtySlugs(slug: string) {
+    const response = await app.request(`/v1/public/clinics/${slug}`);
+    const payload = (await response.json()) as { clinic: { specialties: Array<{ slug: string }> } };
+
+    expect(response.status).toBe(200);
+    return payload.clinic.specialties.map((specialty) => specialty.slug);
+  }
 });
 
 function uniqueEgyptianPhone() {
@@ -263,14 +281,33 @@ function uniqueEgyptianPhone() {
 }
 
 async function deleteTenant(pool: pg.Pool, removedTenantId: string) {
-  await pool.query("begin");
+  const client = await pool.connect();
 
   try {
-    await pool.query("select set_config('app.tenant_id', $1, true)", [removedTenantId]);
-    await pool.query("delete from tenants where id = $1", [removedTenantId]);
-    await pool.query("commit");
+    await client.query("begin");
+    await client.query("select set_config('app.tenant_id', $1, true)", [removedTenantId]);
+    await client.query("delete from tenants where id = $1", [removedTenantId]);
+    await client.query("commit");
   } catch (error) {
-    await pool.query("rollback");
+    await client.query("rollback");
     throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function deactivateDoctor(pool: pg.Pool, tenantId: string, doctorId: string) {
+  const client = await pool.connect();
+
+  try {
+    await client.query("begin");
+    await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+    await client.query("update doctors set status = 'hidden', updated_at = now() where id = $1", [doctorId]);
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
   }
 }

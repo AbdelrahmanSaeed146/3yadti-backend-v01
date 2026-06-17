@@ -34,13 +34,13 @@ Response errors use the shared envelope:
 | `POST /auth/recovery/request` | public | none | Request: `phone` or `email`. Response is always generic. Side effect: recovery ledger/audit. |
 | `POST /auth/recovery/verify` | public | none | Request: recovery token, new phone when applicable. Response: next OTP step or session. |
 | `GET /operator/clinics` | operator-session | membership | Response: active clinic cards, pending invites, badges. |
-| `POST /operator/clinics` | operator-session | none for new owner | Request: `display_name`, `slug`, optional `specialty_slugs[]`, optional `contact_phone`. Response: tenant, clinic, owner membership, onboarding state. |
+| `POST /operator/clinics` | operator-session | none for new owner | Request: `display_name`, `slug`, optional `contact_phone`. Response: tenant, clinic, owner membership, onboarding state. Clinic specialties are not accepted here. |
 | `GET /operator/clinics/{clinic_id}/onboarding` | operator-session | owner or manager | Response: computed onboarding counts, missing gates, and completion flag. Cross-tenant returns `404`. |
-| `PATCH /operator/clinics/{clinic_id}/profile` | operator-session | owner or manager | Request: `display_name`, optional `specialty_slugs[]`, optional `contact_phone`. Response: clinic profile with `specialties[]`. |
+| `PATCH /operator/clinics/{clinic_id}/profile` | operator-session | owner or manager | Request: `display_name`, optional `contact_phone`. Response: clinic profile with doctor-derived `specialties[]`. Manual clinic specialty fields are rejected by contract. |
 | `GET /operator/clinics/{clinic_id}/branches` | operator-session | owner or manager | Response: active branches for onboarding resume. |
 | `POST /operator/clinics/{clinic_id}/branches` | operator-session | owner or manager | Request: `name`, `city`, `address_line`, optional `phone`, optional `is_primary`. Response: branch. |
 | `GET /operator/clinics/{clinic_id}/doctors` | operator-session | owner or manager | Response: active doctors for onboarding resume. |
-| `POST /operator/clinics/{clinic_id}/doctors` | operator-session | owner or manager | Request: `slug`, `display_name`, `primary_specialty_slug`, optional `specialty_slugs[]`, optional legacy `specialty`, optional `bio`. Response: doctor with `primary_specialty` and `specialties[]`. |
+| `POST /operator/clinics/{clinic_id}/doctors` | operator-session | owner or manager | Request: `slug`, `display_name`, `primary_specialty_slug`, optional `specialty_slugs[]`, optional legacy `specialty`, optional `attach_owner`, optional `bio`. `attach_owner=true` is used only for solo owner-as-doctor onboarding. Response: doctor with `primary_specialty` and `specialties[]`. |
 | `GET /operator/clinics/{clinic_id}/services` | operator-session | owner or manager | Response: active services. |
 | `POST /operator/clinics/{clinic_id}/services` | operator-session | owner or manager | Request: `name`, `duration_minutes` in `10/15/20/30/60`, optional `price_egp`. Response: service. |
 | `GET /operator/clinics/{clinic_id}/doctors/{doctor_id}/services` | operator-session | owner or manager | Response: doctor-service mappings for onboarding resume. |
@@ -53,7 +53,7 @@ Response errors use the shared envelope:
 
 | Endpoint | Auth | Permission | Contract |
 | --- | --- | --- | --- |
-| `GET /public/clinics/{slug}` | public | none | Response: `clinic` with `id`, `slug`, `display_name`, `contact_phone_e164`, display-only `payment_methods`, derived `specialties[]`, active `branches[]`, active `doctors[]`, per-doctor `services[]`, per-doctor weekly `availability_rules[]`, and clinic `reviews`. Draft/unlisted/suspended/archived clinics return `404`. |
+| `GET /public/clinics/{slug}` | public | none | Response: `clinic` with `id`, `slug`, `display_name`, `contact_phone_e164`, display-only `payment_methods`, doctor/service-derived `specialties[]`, active `branches[]`, active `doctors[]`, per-doctor `services[]`, per-doctor weekly `availability_rules[]`, and clinic `reviews`. Draft/unlisted/suspended/archived clinics return `404`. |
 | `GET /public/clinics/{slug}/availability-summary` | public | none | Query: optional `specialty`, optional `from` date, optional `days` 1-31. Response: `clinic_slug`, date window, and doctor rows with `today`, `next_available`, or `not_available`. Current Flow 2 summary is based on weekly availability rules only; real slot conflicts and holds arrive in Flow 3. |
 | `GET /public/doctors/{slug}` | public | none | Response: shared public doctor profile with primary/additional specialties, reviews, and `clinics[]`; each clinic row includes branch info and services. Doctor slug lookup uses the public doctor index and then reads each clinic through tenant-scoped RLS. |
 | `POST /public/clinic-reports` | public | none | Request: `clinic_slug`, `reason` (`appears_closed`, `wrong_info`, `unsafe_or_unlicensed`, `other`), optional `details`, optional `contact`. Response: `report.id`, `status`, `created_at`. Rate limiting is still pending the shared rate-limit layer. |

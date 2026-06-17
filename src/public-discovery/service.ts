@@ -15,7 +15,7 @@ import {
 } from "../db/schema.js";
 import { type DbTransaction, runWithTenant } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
-import { clinicSpecialtyRows, doctorSpecialtyRows, type SpecialtyRow } from "../specialties/service.js";
+import { doctorSpecialtyRows, type SpecialtyRow } from "../specialties/service.js";
 
 export type PublicReportInput = {
   clinicSlug: string;
@@ -32,8 +32,7 @@ export async function publicClinic(db: Db, slug: string) {
 
   return runWithTenant(db, tenantId, async (tx) => {
     const tenant = await activePublicTenant(tx, tenantId);
-    const [specialties, branchRows, doctorRows, serviceRows, doctorServiceRows, availabilityRows, reviewRows] = await Promise.all([
-      clinicSpecialtyRows(tx, tenantId),
+    const [branchRows, doctorRows, serviceRows, doctorServiceRows, availabilityRows, reviewRows] = await Promise.all([
       activeBranches(tx),
       activeDoctors(tx),
       activeServices(tx),
@@ -48,7 +47,7 @@ export async function publicClinic(db: Db, slug: string) {
 
     return {
       clinic: tenant,
-      specialties: derivedClinicSpecialties(specialties, doctorRows, specialtiesByDoctor),
+      specialties: derivedClinicSpecialties(doctorRows, specialtiesByDoctor, activeServiceDoctorIds(doctorServiceRows, serviceRows)),
       branches: branchRows,
       doctors: doctorRows.map((doctor) => ({
         ...doctor,
@@ -90,6 +89,7 @@ export async function publicAvailabilitySummary(db: Db, slug: string, input: { s
     from: isoDate(fromDate),
     days,
     doctors: clinic.doctors
+      .filter((doctor) => doctor.services.length > 0)
       .filter((doctor) => !specialty || doctor.specialties.some((doctorSpecialty) => doctorSpecialty.slug === specialty))
       .map((doctor) => {
         const nextRule = nextAvailabilityRule(doctor.availabilityRules, fromDate, days);
@@ -263,19 +263,32 @@ function publishedReviews(tx: DbTransaction) {
 }
 
 function derivedClinicSpecialties(
-  clinicSpecialties: SpecialtyRow[],
   doctorRows: Array<typeof doctors.$inferSelect>,
   specialtiesByDoctor: Map<string, { primary: SpecialtyRow | null; specialties: SpecialtyRow[] }>,
+  doctorIdsWithActiveServices: Set<string>,
 ) {
-  const bySlug = new Map(clinicSpecialties.map((specialty) => [specialty.slug, specialty]));
+  const bySlug = new Map<string, SpecialtyRow>();
 
   for (const doctor of doctorRows) {
+    if (!doctorIdsWithActiveServices.has(doctor.id)) {
+      continue;
+    }
+
     for (const specialty of specialtiesByDoctor.get(doctor.id)?.specialties ?? []) {
       bySlug.set(specialty.slug, specialty);
     }
   }
 
-  return [...bySlug.values()].sort((a, b) => a.nameEn.localeCompare(b.nameEn));
+  return [...bySlug.values()].sort((a, b) => a.sortOrder - b.sortOrder || a.nameEn.localeCompare(b.nameEn));
+}
+
+function activeServiceDoctorIds(
+  doctorServiceRows: Array<typeof doctorServices.$inferSelect>,
+  serviceRows: Array<typeof services.$inferSelect>,
+) {
+  const activeServiceIds = new Set(serviceRows.map((service) => service.id));
+  const doctorIds = doctorServiceRows.filter((row) => activeServiceIds.has(row.serviceId)).map((row) => row.doctorId);
+  return new Set(doctorIds);
 }
 
 type ReviewRow = typeof reviews.$inferSelect & { clinicName?: string };

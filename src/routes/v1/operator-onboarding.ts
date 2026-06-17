@@ -132,10 +132,8 @@ const CreateBranchSchema = z.object({
 });
 const UpdateClinicProfileSchema = z.object({
   display_name: z.string().trim().min(2).max(120),
-  specialty: z.string().trim().min(2).max(120).optional(),
-  specialty_slugs: z.array(SpecialtySlugSchema).max(12).optional(),
   contact_phone: OptionalPhoneSchema,
-});
+}).strict();
 const PaymentMethodSchema = z.object({
   kind: z.enum(["cash", "card", "instapay", "fawry", "vodafone_cash", "orange_cash", "we_pay", "meeza", "paymob", "bank", "other"]),
   enabled: z.boolean(),
@@ -155,6 +153,7 @@ const CreateDoctorSchema = z.object({
   specialty: z.string().trim().min(2).max(120).optional(),
   primary_specialty_slug: SpecialtySlugSchema.optional(),
   specialty_slugs: z.array(SpecialtySlugSchema).max(8).optional(),
+  attach_owner: z.boolean().optional().default(false),
   bio: z.string().trim().max(1000).optional(),
 }).refine((input) => input.primary_specialty_slug || input.specialty || (input.specialty_slugs?.length ?? 0) > 0, {
   message: "primary specialty is required",
@@ -325,8 +324,6 @@ function registerClinicProfile(route: OpenAPIHono, options: OperatorOnboardingRo
     const payload = context.req.valid("json");
     const clinic = await updateClinicProfile(options.db, account.user.id, params.clinic_id, withoutUndefined({
       displayName: payload.display_name,
-      specialty: payload.specialty,
-      specialtySlugs: payload.specialty_slugs,
       contactPhoneE164: payload.contact_phone,
     }));
 
@@ -482,6 +479,7 @@ function doctorInput(payload: z.infer<typeof CreateDoctorSchema>) {
     specialty: payload.specialty,
     primarySpecialtySlug: payload.primary_specialty_slug,
     specialtySlugs: payload.specialty_slugs,
+    attachOwner: payload.attach_owner,
     bio: payload.bio,
   });
 }

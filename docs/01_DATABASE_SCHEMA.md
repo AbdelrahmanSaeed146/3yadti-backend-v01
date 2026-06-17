@@ -123,22 +123,25 @@ Columns: `id`, `slug`, `name_ar`, `name_en`, `is_active`, `sort_order`.
 Constraints: unique `slug`.
 
 ### `clinic_specialties`
-Purpose: specialty filters for clinic pages.
+Purpose: legacy/cache table only; not the source of truth for clinic public specialty filters.
 Columns: `tenant_id`, `clinic_id`, `specialty_id`, `created_at`.
 Constraints: composite PK.
+Rules: do not populate from clinic profile forms. Public filters are derived from active doctors, doctor specialties, and active service mappings.
 RLS: tenant-owned.
 
 ### `doctors`
 Purpose: practitioner profile and public doctor page.
-Columns: `id`, `tenant_id`, `user_id`, `slug`, `display_name`, `bio`, `license_text`, `status`, `created_at`, `updated_at`.
+Columns: `id`, `tenant_id`, `user_id`, `slug`, `display_name`, `primary_specialty_id`, `bio`, `license_text`, `status`, `created_at`, `updated_at`.
 Constraints: unique tenant/slug; optional user FK for login.
+Rules: owner-as-doctor onboarding links `user_id` to the owner account. Invited doctors must become loginable accounts when the invite flow is implemented.
 Indexes: `idx_doctors_tenant_status`.
 RLS: tenant-owned.
 
 ### `doctor_specialties`
 Purpose: one or more specialties per doctor.
-Columns: `tenant_id`, `doctor_id`, `specialty_id`, `created_at`.
+Columns: `tenant_id`, `doctor_id`, `specialty_id`, `is_primary`, `created_at`.
 Constraints: composite PK.
+Rules: each active doctor needs one primary specialty. Clinic public specialties are projected from these rows for active doctors and active service mappings.
 RLS: tenant-owned.
 
 ### `services`

@@ -47,14 +47,12 @@ describeWithDb("operator onboarding flow", () => {
       clinic: {
         tenant_id: tenantId,
         display_name: "Setup Clinic Updated",
-        specialty: "dermatology",
-        specialties: [
-          { slug: "dermatology", name_en: "Dermatology" },
-          { slug: "dentistry", name_en: "Dentistry" },
-        ],
+        specialty: null,
+        specialties: [],
         contact_phone_e164: "+201000000000",
       },
     });
+    await expect(updateProfileWithManualSpecialties(ownerToken, tenantId)).resolves.toBe(400);
     await expect(savePaymentMethods(ownerToken, tenantId)).resolves.toMatchObject({
       clinic: { payment_methods: [{ kind: "cash", enabled: true }] },
     });
@@ -76,11 +74,9 @@ describeWithDb("operator onboarding flow", () => {
     expect(doctor).toMatchObject({
       specialty: "Dentistry",
       primary_specialty: { slug: "dentistry", name_en: "Dentistry" },
-      specialties: [
-        { slug: "dentistry", name_en: "Dentistry" },
-        { slug: "orthopedics", name_en: "Orthopedics" },
-      ],
+      specialties: [{ slug: "dentistry", name_en: "Dentistry" }],
     });
+    await expect(ownerDoctorUserId(pool, tenantId, doctor.id)).resolves.toBe(await ownerUserId(pool, ownerPhone));
 
     await expect(mapDoctorServices(ownerToken, tenantId, doctor.id, service.id)).resolves.toMatchObject({
       services: [{ doctor_id: doctor.id, service_id: service.id }],
@@ -106,6 +102,10 @@ describeWithDb("operator onboarding flow", () => {
         services: 1,
         doctor_services: 1,
         availability_rules: 1,
+      },
+      clinic: {
+        specialty: "Dentistry",
+        specialties: [{ slug: "dentistry", name_en: "Dentistry" }],
       },
     });
 
@@ -182,7 +182,6 @@ describeWithDb("operator onboarding flow", () => {
       method: "PATCH",
       body: JSON.stringify({
         display_name: "Setup Clinic Updated",
-        specialty_slugs: ["dermatology", "dentistry"],
         contact_phone: "01000000000",
       }),
       headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
@@ -190,6 +189,20 @@ describeWithDb("operator onboarding flow", () => {
 
     expect(response.status).toBe(200);
     return response.json();
+  }
+
+  async function updateProfileWithManualSpecialties(accessToken: string, clinicId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/profile`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        display_name: "Manual Specialty Attempt",
+        specialty_slugs: ["dermatology"],
+        contact_phone: "01000000000",
+      }),
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    });
+
+    return response.status;
   }
 
   async function savePaymentMethods(accessToken: string, clinicId: string) {
@@ -251,7 +264,8 @@ describeWithDb("operator onboarding flow", () => {
         slug: `dr-${randomUUID().slice(0, 8)}`,
         display_name: "Dr Flow",
         primary_specialty_slug: "dentistry",
-        specialty_slugs: ["dentistry", "orthopedics"],
+        specialty_slugs: ["dentistry"],
+        attach_owner: true,
       }),
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -334,14 +348,39 @@ function uniqueEgyptianPhone() {
 }
 
 async function deleteTenant(pool: pg.Pool, removedTenantId: string) {
-  await pool.query("begin");
+  const client = await pool.connect();
 
   try {
-    await pool.query("select set_config('app.tenant_id', $1, true)", [removedTenantId]);
-    await pool.query("delete from tenants where id = $1", [removedTenantId]);
-    await pool.query("commit");
+    await client.query("begin");
+    await client.query("select set_config('app.tenant_id', $1, true)", [removedTenantId]);
+    await client.query("delete from tenants where id = $1", [removedTenantId]);
+    await client.query("commit");
   } catch (error) {
-    await pool.query("rollback");
+    await client.query("rollback");
     throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function ownerUserId(pool: pg.Pool, phoneE164: string) {
+  const rows = await pool.query("select user_id from user_phones where phone_e164 = $1 limit 1", [phoneE164]);
+  return rows.rows[0]?.user_id;
+}
+
+async function ownerDoctorUserId(pool: pg.Pool, tenantId: string, doctorId: string) {
+  const client = await pool.connect();
+
+  try {
+    await client.query("begin");
+    await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+    const rows = await client.query("select user_id from doctors where id = $1 limit 1", [doctorId]);
+    await client.query("commit");
+    return rows.rows[0]?.user_id;
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
   }
 }

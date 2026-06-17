@@ -50,7 +50,7 @@ Backend modules: auth, identity, tenants, onboarding, catalog seed readers, bill
 Tables:
 - Identity: `users`, `user_phones`, `user_emails`, `auth_sessions`, `otp_challenges`, `recovery_challenges`
 - Tenant: `tenants`, `clinics`, `branches`, `clinic_memberships`
-- Catalog: `specialties`, `clinic_specialties`, `doctors`, `doctor_specialties`, `services`, `doctor_services`, `availability_rules`
+- Catalog: `specialties`, `doctors`, `doctor_specialties`, `services`, `doctor_services`, `availability_rules`; `clinic_specialties` is legacy/cache only, not the specialty source of truth.
 - Billing: `subscriptions`, `credit_accounts`, `promo_redemptions`
 - Audit: `audit_logs`
 
@@ -88,7 +88,9 @@ Done:
 - Owner can create a clinic from an empty account.
 - Clinic switcher lists memberships and pending invites.
 - Onboarding persists each step and resumes correctly.
-- Completed clinic has branch, clinic specialties, doctors with primary specialties, services, availability, subscription shell, and owner membership.
+- Completed clinic has branch, doctors with primary specialties, services, doctor-service mappings, availability, subscription shell, and owner membership.
+- Owner-as-doctor onboarding links the owner user account to the created doctor.
+- Public clinic specialties are derived from active doctors and active service mappings.
 
 ## Flow 2 - Public Discovery Pages
 
@@ -101,7 +103,7 @@ Frontend screens:
 - `/dr/[slug]`
 
 Backend modules: public clinics, public doctors, specialties, reviews, SEO discovery data.
-Tables: `clinics`, `branches`, `clinic_specialties`, `doctors`, `doctor_specialties`, `services`, `doctor_services`, `availability_exceptions`, `reviews`, `review_reports`.
+Tables: `clinics`, `branches`, `doctors`, `doctor_specialties`, `services`, `doctor_services`, `availability_exceptions`, `reviews`, `review_reports`.
 
 Endpoints:
 - `GET /v1/public/clinics/{slug}`
@@ -115,7 +117,7 @@ Jobs:
 Tests:
 - Unlisted/suspended/archived clinics do not expose bookable slots.
 - Doctor page aggregates reviews across clinics without leaking private clinic data.
-- Clinic page filters by specialty and keeps doctor/clinic pinned for booking links.
+- Clinic page filters by doctor/service-derived specialty and keeps doctor/clinic pinned for booking links.
 
 Done:
 - Public pages can render without mock data.
