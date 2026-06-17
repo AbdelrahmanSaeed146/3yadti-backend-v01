@@ -6,6 +6,7 @@ import { errorHandler, notFoundHandler } from "./http/errors.js";
 import { requestContextMiddleware } from "./http/middleware/request-context.js";
 import { tenantContextMiddleware } from "./http/middleware/tenant-context.js";
 import { createSystemRoute } from "./routes/health.js";
+import { createSwaggerRoute } from "./routes/swagger.js";
 import { createV1Route } from "./routes/v1/index.js";
 import type { ReadinessCheck } from "./system/readiness.js";
 import type { Env } from "./config/env.js";
@@ -34,6 +35,7 @@ export function createApp(options: AppOptions = {}) {
   app.use("*", tenantContextMiddleware);
 
   app.route("/", createSystemRoute(options.readinessCheck));
+  app.route("/swagger", createSwaggerRoute());
   app.route("/v1", options.db && options.env ? createV1Route({ db: options.db, env: options.env }) : createV1Route());
 
   app.doc("/openapi.json", {

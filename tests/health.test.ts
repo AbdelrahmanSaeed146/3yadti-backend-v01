@@ -17,5 +17,14 @@ describe("health route", () => {
       service: "backend_3yadti",
     });
   });
-});
 
+  it("serves Swagger UI for the OpenAPI contract", async () => {
+    const response = await app.request("/swagger/index.html");
+    const body = await response.text();
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/html");
+    expect(body).toContain("/openapi.json");
+    expect(body).toContain("SwaggerUIBundle");
+  });
+});
