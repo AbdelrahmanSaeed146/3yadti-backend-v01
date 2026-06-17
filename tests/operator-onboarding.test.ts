@@ -1,0 +1,253 @@
+import { randomUUID } from "node:crypto";
+
+import "dotenv/config";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { createApp } from "../src/app.js";
+import { loadEnv, type Env } from "../src/config/env.js";
+import { createDb } from "../src/db/client.js";
+
+const databaseUrl = process.env.DATABASE_URL;
+const jwtSecret = process.env.JWT_SECRET;
+const describeWithDb = databaseUrl && jwtSecret ? describe : describe.skip;
+
+describeWithDb("operator onboarding flow", () => {
+  let env: Env;
+  let pool: pg.Pool;
+  let app: ReturnType<typeof createApp>;
+  let ownerToken = "";
+  let outsiderToken = "";
+  let tenantId = "";
+  const ownerPhone = uniqueEgyptianPhone();
+  const outsiderPhone = uniqueEgyptianPhone();
+  const clinicSlug = `setup-${randomUUID().slice(0, 8)}`;
+
+  beforeAll(async () => {
+    env = loadEnv();
+    const database = createDb(env.DATABASE_URL, { runtimeRole: env.DATABASE_RUNTIME_ROLE });
+    pool = database.pool;
+    app = createApp({ db: database.db, env });
+    ownerToken = await operatorToken(ownerPhone);
+    outsiderToken = await operatorToken(outsiderPhone);
+    tenantId = await createClinic(ownerToken, clinicSlug);
+  });
+
+  afterAll(async () => {
+    if (tenantId) {
+      await deleteTenant(pool, tenantId);
+    }
+
+    await pool.query("delete from users where id in (select user_id from user_phones where phone_e164 = any($1::text[]))", [[ownerPhone, outsiderPhone]]);
+    await pool.end();
+  });
+
+  it("tracks onboarding gaps until the clinic has branch, doctor, service mapping, and availability", async () => {
+    const initialStatus = await getOnboarding(ownerToken, tenantId);
+
+    expect(initialStatus.onboarding).toMatchObject({
+      is_complete: false,
+      missing_steps: ["branch", "doctor", "service", "doctor_service", "availability"],
+    });
+
+    const branch = await createBranch(ownerToken, tenantId);
+    const doctor = await createDoctor(ownerToken, tenantId);
+    const service = await createService(ownerToken, tenantId);
+
+    await expect(mapDoctorServices(ownerToken, tenantId, doctor.id, service.id)).resolves.toMatchObject({
+      services: [{ doctor_id: doctor.id, service_id: service.id }],
+    });
+    await expect(getDoctorServices(ownerToken, tenantId, doctor.id)).resolves.toMatchObject({
+      services: [{ doctor_id: doctor.id, service_id: service.id }],
+    });
+    await expect(replaceAvailability(ownerToken, tenantId, doctor.id, branch.id)).resolves.toMatchObject({
+      rules: [{ doctor_id: doctor.id, branch_id: branch.id, day_of_week: 1 }],
+    });
+    await expect(getAvailability(ownerToken, tenantId, doctor.id)).resolves.toMatchObject({
+      rules: [{ doctor_id: doctor.id, branch_id: branch.id, day_of_week: 1 }],
+    });
+
+    const completedStatus = await getOnboarding(ownerToken, tenantId);
+
+    expect(completedStatus.onboarding).toMatchObject({
+      is_complete: true,
+      missing_steps: [],
+      counts: {
+        branches: 1,
+        doctors: 1,
+        services: 1,
+        doctor_services: 1,
+        availability_rules: 1,
+      },
+    });
+  }, 20_000);
+
+  it("hides another tenant's onboarding resources from an unrelated operator", async () => {
+    const response = await app.request(`/v1/operator/clinics/${tenantId}/onboarding`, {
+      headers: { Authorization: `Bearer ${outsiderToken}` },
+    });
+
+    expect(response.status).toBe(404);
+  });
+
+  async function operatorToken(phoneE164: string) {
+    const challengeResponse = await app.request("/v1/auth/otp/request", {
+      method: "POST",
+      body: JSON.stringify({ phone: phoneE164, surface: "operator", purpose: "operator_login" }),
+      headers: { "Content-Type": "application/json" },
+    });
+    const challenge = (await challengeResponse.json()) as { challenge_id: string };
+
+    const sessionResponse = await app.request("/v1/auth/otp/verify", {
+      method: "POST",
+      body: JSON.stringify({ challenge_id: challenge.challenge_id, code: env.OTP_DEV_CODE, surface: "operator" }),
+      headers: { "Content-Type": "application/json" },
+    });
+    const session = (await sessionResponse.json()) as { access_token: string };
+
+    return session.access_token;
+  }
+
+  async function createClinic(accessToken: string, slug: string) {
+    const response = await app.request("/v1/operator/clinics", {
+      method: "POST",
+      body: JSON.stringify({ display_name: "Onboarding Clinic", slug }),
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+    });
+    const created = (await response.json()) as { clinic: { tenant_id: string } };
+
+    return created.clinic.tenant_id;
+  }
+
+  async function getOnboarding(accessToken: string, clinicId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/onboarding`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json() as Promise<{ onboarding: { is_complete: boolean; missing_steps: string[]; counts: Record<string, number> } }>;
+  }
+
+  async function createBranch(accessToken: string, clinicId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/branches`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Main Branch",
+        city: "Cairo",
+        address_line: "12 Test Street",
+        phone: "01012345678",
+      }),
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+    });
+    const payload = (await response.json()) as { branch: { id: string } };
+
+    expect(response.status).toBe(201);
+    return payload.branch;
+  }
+
+  async function createDoctor(accessToken: string, clinicId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/doctors`, {
+      method: "POST",
+      body: JSON.stringify({
+        slug: `dr-${randomUUID().slice(0, 8)}`,
+        display_name: "Dr Flow",
+        specialty: "Dentistry",
+      }),
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+    });
+    const payload = (await response.json()) as { doctor: { id: string } };
+
+    expect(response.status).toBe(201);
+    return payload.doctor;
+  }
+
+  async function createService(accessToken: string, clinicId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/services`, {
+      method: "POST",
+      body: JSON.stringify({ name: `Consultation ${randomUUID().slice(0, 8)}`, duration_minutes: 30, price_egp: 300 }),
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+    });
+    const payload = (await response.json()) as { service: { id: string } };
+
+    expect(response.status).toBe(201);
+    return payload.service;
+  }
+
+  async function mapDoctorServices(accessToken: string, clinicId: string, doctorId: string, serviceId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/doctors/${doctorId}/services`, {
+      method: "PUT",
+      body: JSON.stringify({ services: [{ service_id: serviceId }] }),
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  async function getDoctorServices(accessToken: string, clinicId: string, doctorId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/doctors/${doctorId}/services`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  async function replaceAvailability(accessToken: string, clinicId: string, doctorId: string, branchId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/doctors/${doctorId}/availability-rules`, {
+      method: "PUT",
+      body: JSON.stringify({
+        rules: [{ branch_id: branchId, day_of_week: 1, start_time: "09:00", end_time: "13:00", slot_duration_minutes: 30 }],
+      }),
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  async function getAvailability(accessToken: string, clinicId: string, doctorId: string) {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/doctors/${doctorId}/availability-rules`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+});
+
+function uniqueEgyptianPhone() {
+  const numericSuffix = randomUUID().replace(/\D/g, "").padEnd(8, "0").slice(0, 8);
+  return `+2011${numericSuffix}`;
+}
+
+async function deleteTenant(pool: pg.Pool, removedTenantId: string) {
+  await pool.query("begin");
+
+  try {
+    await pool.query("select set_config('app.tenant_id', $1, true)", [removedTenantId]);
+    await pool.query("delete from tenants where id = $1", [removedTenantId]);
+    await pool.query("commit");
+  } catch (error) {
+    await pool.query("rollback");
+    throw error;
+  }
+}

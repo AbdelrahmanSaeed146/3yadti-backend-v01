@@ -52,7 +52,10 @@ describeWithDb("operator auth flow", () => {
 
     expect(requestResponse.status).toBe(201);
     const challenge = (await requestResponse.json()) as { challenge_id: string; delivery: { dev_code?: string } };
-    expect(challenge.delivery.dev_code).toBe(env.OTP_DEV_CODE);
+
+    if (env.NODE_ENV !== "production") {
+      expect(challenge.delivery.dev_code).toBe(env.OTP_DEV_CODE);
+    }
 
     const verifyResponse = await app.request("/v1/auth/otp/verify", {
       method: "POST",

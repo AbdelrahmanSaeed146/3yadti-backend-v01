@@ -7,6 +7,7 @@ import {
   pgTable,
   primaryKey,
   text,
+  time,
   timestamp,
   uniqueIndex,
   uuid,
@@ -121,6 +122,119 @@ export const clinicMemberships = pgTable(
     tenantUserUnique: uniqueIndex("uq_clinic_memberships_tenant_user").on(table.tenantId, table.userId),
     tenantRoleIdx: index("idx_clinic_memberships_tenant_role").on(table.tenantId, table.roleKey),
     userIdx: index("idx_clinic_memberships_user_id").on(table.userId),
+  }),
+);
+
+export const branches = pgTable(
+  "branches",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    city: text("city").notNull(),
+    addressLine: text("address_line").notNull(),
+    phoneE164: text("phone_e164"),
+    isPrimary: boolean("is_primary").notNull().default(false),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantIdx: index("idx_branches_tenant_id").on(table.tenantId),
+    tenantPrimaryUnique: uniqueIndex("uq_branches_one_primary_per_tenant").on(table.tenantId).where(sql`is_primary = true`),
+  }),
+);
+
+export const doctors = pgTable(
+  "doctors",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+    slug: text("slug").notNull(),
+    displayName: text("display_name").notNull(),
+    specialty: text("specialty").notNull(),
+    bio: text("bio"),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantIdx: index("idx_doctors_tenant_id").on(table.tenantId),
+    tenantSlugUnique: uniqueIndex("uq_doctors_tenant_slug").on(table.tenantId, table.slug),
+  }),
+);
+
+export const services = pgTable(
+  "services",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    durationMinutes: integer("duration_minutes").notNull(),
+    priceEgp: integer("price_egp"),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantIdx: index("idx_services_tenant_id").on(table.tenantId),
+    tenantNameUnique: uniqueIndex("uq_services_tenant_name").on(table.tenantId, table.name),
+  }),
+);
+
+export const doctorServices = pgTable(
+  "doctor_services",
+  {
+    doctorId: uuid("doctor_id")
+      .notNull()
+      .references(() => doctors.id, { onDelete: "cascade" }),
+    serviceId: uuid("service_id")
+      .notNull()
+      .references(() => services.id, { onDelete: "cascade" }),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    priceOverrideEgp: integer("price_override_egp"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.doctorId, table.serviceId], name: "pk_doctor_services" }),
+    tenantIdx: index("idx_doctor_services_tenant_id").on(table.tenantId),
+    serviceIdx: index("idx_doctor_services_service_id").on(table.serviceId),
+  }),
+);
+
+export const availabilityRules = pgTable(
+  "availability_rules",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    doctorId: uuid("doctor_id")
+      .notNull()
+      .references(() => doctors.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    dayOfWeek: integer("day_of_week").notNull(),
+    startTime: time("start_time").notNull(),
+    endTime: time("end_time").notNull(),
+    slotDurationMinutes: integer("slot_duration_minutes").notNull(),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantDoctorIdx: index("idx_availability_rules_tenant_doctor").on(table.tenantId, table.doctorId),
+    branchIdx: index("idx_availability_rules_branch_id").on(table.branchId),
   }),
 );
 

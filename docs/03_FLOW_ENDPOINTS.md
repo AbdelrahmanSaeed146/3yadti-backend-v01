@@ -35,9 +35,18 @@ Response errors use the shared envelope:
 | `POST /auth/recovery/verify` | public | none | Request: recovery token, new phone when applicable. Response: next OTP step or session. |
 | `GET /operator/clinics` | operator-session | membership | Response: active clinic cards, pending invites, badges. |
 | `POST /operator/clinics` | operator-session | none for new owner | Request: clinic basics. Response: tenant, clinic, owner membership, onboarding state. |
-| `GET /operator/onboarding` | operator-session | owner or onboarding actor | Response: current step data and missing gates. |
-| `PATCH /operator/onboarding` | operator-session | owner or onboarding actor | Request: partial step payload. Response: updated onboarding state. |
-| `POST /operator/onboarding:complete` | operator-session | owner | Validates doctor/service/hours gates. Response: clinic summary and first route. |
+| `GET /operator/clinics/{clinic_id}/onboarding` | operator-session | owner or manager | Response: computed onboarding counts, missing gates, and completion flag. Cross-tenant returns `404`. |
+| `GET /operator/clinics/{clinic_id}/branches` | operator-session | owner or manager | Response: active branches for onboarding resume. |
+| `POST /operator/clinics/{clinic_id}/branches` | operator-session | owner or manager | Request: `name`, `city`, `address_line`, optional `phone`, optional `is_primary`. Response: branch. |
+| `GET /operator/clinics/{clinic_id}/doctors` | operator-session | owner or manager | Response: active doctors for onboarding resume. |
+| `POST /operator/clinics/{clinic_id}/doctors` | operator-session | owner or manager | Request: `slug`, `display_name`, `specialty`, optional `bio`. Response: doctor. |
+| `GET /operator/clinics/{clinic_id}/services` | operator-session | owner or manager | Response: active services. |
+| `POST /operator/clinics/{clinic_id}/services` | operator-session | owner or manager | Request: `name`, `duration_minutes` in `10/15/20/30/60`, optional `price_egp`. Response: service. |
+| `GET /operator/clinics/{clinic_id}/doctors/{doctor_id}/services` | operator-session | owner or manager | Response: doctor-service mappings for onboarding resume. |
+| `PUT /operator/clinics/{clinic_id}/doctors/{doctor_id}/services` | operator-session | owner or manager | Request: full replacement `services[]` mapping. Response: mappings. |
+| `GET /operator/clinics/{clinic_id}/doctors/{doctor_id}/availability-rules` | operator-session | owner or manager | Response: weekly availability rules for onboarding resume. |
+| `PUT /operator/clinics/{clinic_id}/doctors/{doctor_id}/availability-rules` | operator-session | owner or manager | Request: full replacement `rules[]`. Response: rules. |
+| `POST /operator/onboarding:complete` | operator-session | owner | Deferred until publish/go-live gating; current MVP status is computed by `GET /operator/clinics/{clinic_id}/onboarding`. |
 
 ## Public Discovery
 

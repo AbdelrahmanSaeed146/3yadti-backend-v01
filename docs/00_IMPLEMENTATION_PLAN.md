@@ -61,9 +61,18 @@ Endpoints:
 - `POST /v1/auth/recovery/verify`
 - `GET /v1/operator/clinics`
 - `POST /v1/operator/clinics`
-- `GET /v1/operator/onboarding`
-- `PATCH /v1/operator/onboarding`
-- `POST /v1/operator/onboarding:complete`
+- `GET /v1/operator/clinics/{clinic_id}/onboarding`
+- `GET /v1/operator/clinics/{clinic_id}/branches`
+- `POST /v1/operator/clinics/{clinic_id}/branches`
+- `GET /v1/operator/clinics/{clinic_id}/doctors`
+- `POST /v1/operator/clinics/{clinic_id}/doctors`
+- `GET /v1/operator/clinics/{clinic_id}/services`
+- `POST /v1/operator/clinics/{clinic_id}/services`
+- `GET /v1/operator/clinics/{clinic_id}/doctors/{doctor_id}/services`
+- `PUT /v1/operator/clinics/{clinic_id}/doctors/{doctor_id}/services`
+- `GET /v1/operator/clinics/{clinic_id}/doctors/{doctor_id}/availability-rules`
+- `PUT /v1/operator/clinics/{clinic_id}/doctors/{doctor_id}/availability-rules`
+- `POST /v1/operator/onboarding:complete` is deferred until go-live/publish gating.
 
 Jobs:
 - Write OTP and invite messages to the WhatsApp/team ledger.
