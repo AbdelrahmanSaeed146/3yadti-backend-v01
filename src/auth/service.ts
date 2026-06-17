@@ -258,7 +258,21 @@ async function insertOperatorClinic(db: Db, input: CreateOperatorClinicInput) {
 }
 
 function isUniqueViolation(error: unknown) {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "23505";
+  return pgErrorCode(error) === "23505";
+}
+
+function pgErrorCode(error: unknown, depth = 0): string | undefined {
+  if (depth > 4 || typeof error !== "object" || error === null) {
+    return undefined;
+  }
+
+  const record = error as Record<string, unknown>;
+
+  if (typeof record.code === "string") {
+    return record.code;
+  }
+
+  return pgErrorCode(record.cause, depth + 1);
 }
 
 export function authPurposeForSurface(surface: AuthSurface) {

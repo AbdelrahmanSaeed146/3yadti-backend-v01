@@ -21,8 +21,10 @@ describeWithDb("operator auth flow", () => {
 
   const phoneE164 = uniqueEgyptianPhone();
   const registerPhoneE164 = uniqueEgyptianPhone();
+  const duplicateEmailPhoneE164 = uniqueEgyptianPhone();
   const localPhone = phoneE164.replace("+20", "0");
   const registerLocalPhone = registerPhoneE164.replace("+20", "0");
+  const duplicateEmailLocalPhone = duplicateEmailPhoneE164.replace("+20", "0");
   const recoveryEmail = `owner-${randomUUID().slice(0, 8)}@example.test`;
   const clinicSlug = `flow-${randomUUID().slice(0, 8)}`;
 
@@ -38,7 +40,9 @@ describeWithDb("operator auth flow", () => {
       await deleteTenant(pool, tenantId);
     }
 
-    await pool.query("delete from users where id in (select user_id from user_phones where phone_e164 = any($1::text[]))", [[phoneE164, registerPhoneE164]]);
+    await pool.query("delete from users where id in (select user_id from user_phones where phone_e164 = any($1::text[]))", [
+      [phoneE164, registerPhoneE164, duplicateEmailPhoneE164],
+    ]);
     await pool.end();
   });
 
@@ -153,6 +157,41 @@ describeWithDb("operator auth flow", () => {
       headers: { "Content-Type": "application/json" },
     });
     expect(duplicateRegisterResponse.status).toBe(401);
+  });
+
+  it("returns conflict when a recovery email belongs to another account", async () => {
+    const phoneChallengeResponse = await app.request("/v1/auth/otp/request", {
+      method: "POST",
+      body: JSON.stringify({ phone: duplicateEmailLocalPhone, surface: "operator", purpose: "operator_login" }),
+      headers: { "Content-Type": "application/json" },
+    });
+    const phoneChallenge = (await phoneChallengeResponse.json()) as { challenge_id: string };
+
+    const emailChallengeResponse = await app.request("/v1/auth/email/request", {
+      method: "POST",
+      body: JSON.stringify({ email: recoveryEmail, surface: "operator", purpose: "operator_recovery" }),
+      headers: { "Content-Type": "application/json" },
+    });
+    const emailChallenge = (await emailChallengeResponse.json()) as { challenge_id: string };
+
+    const registerResponse = await app.request("/v1/auth/operator/register", {
+      method: "POST",
+      body: JSON.stringify({
+        phone_challenge_id: phoneChallenge.challenge_id,
+        phone_code: env.OTP_DEV_CODE,
+        recovery_email_challenge_id: emailChallenge.challenge_id,
+        recovery_email_code: env.OTP_DEV_CODE,
+      }),
+      headers: { "Content-Type": "application/json" },
+    });
+
+    expect(registerResponse.status).toBe(409);
+    await expect(registerResponse.json()).resolves.toMatchObject({
+      error: {
+        code: "conflict",
+        message: "Recovery email is already attached to another account",
+      },
+    });
   });
 
   it("creates and lists an owner clinic shell", async () => {
