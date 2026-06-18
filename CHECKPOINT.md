@@ -1,6 +1,6 @@
 # Backend Checkpoint
 
-Last updated: 2026-06-18
+Last updated: 2026-06-19
 
 ## 1. Current Goal
 
@@ -42,10 +42,10 @@ This checkpoint is the handover state for continuing backend implementation with
 
 Latest pushed commits at this checkpoint:
 
-- Backend repo: `8647704` - `fix: handle duplicate recovery email`
-- Operator frontend repo: `e8d3b29` - `fix: localize auth errors and allow register edits`
+- Backend repo: `dda2459` - `feat(billing): enforce plan entitlements and seat caps` (deployed to Railway as deployment `e6b0bad0`)
+- Operator frontend repo: `9fbf7e4` - `feat(billing): read clinic tier from backend session entitlements`
 - Consumer frontend repo: `9a15422` - `feat: integrate public discovery pages`
-- Umbrella repo pointer update: `6f298a2` - `chore: update operator auth fix pointer`
+- Umbrella repo pointer update: `04ad5df` - `chore: bump submodule pointers to plan-entitlements enforcement`
 
 ## 4. What Is Being Changed Now
 
@@ -230,8 +230,9 @@ forward from Flow 9 with a minimal, migration-free slice:
   successful: a selected paid plan is active immediately.
 - Tests: `tests/entitlements.test.ts` (unit, always runs) + a Free-cap go-live scenario in
   `tests/operator-onboarding.test.ts` (DB-gated). Local: typecheck + build + `npm test`
-  green (13 passed, DB suites skip without `DATABASE_URL`). DB-gated assertions still need
-  a `railway run --service api npm test` (or local Postgres) to execute.
+  green (13 passed, DB suites skip without `DATABASE_URL`). The DB-gated paths were since
+  verified against the live backend (see §11): entitlements come from the session and the
+  seat cap returns `403 package_limit:1`.
 
 Frontend (operator) — DONE in the same audit:
 - `lib/dev/package.tsx` now sources `usePackage().pkg` + `entitlements` from the active clinic's
@@ -242,4 +243,42 @@ Frontend (operator) — DONE in the same audit:
 - `app/(auth)/onboarding/page.tsx` refreshes stored memberships after go-live (instead of seeding the
   client toggle) so the selected plan is live on `/today`.
 - Dev toolbar kept as a dev-only override under a separate key (`3yadti.op.pkg.dev`); hidden in prod.
-- Verified: `tsc --noEmit`, `eslint`, `next build` all green. Browser validation still recommended.
+- Verified: `tsc --noEmit`, `eslint`, `next build` all green. Browser validation: DONE — see §11.
+
+## 11. Commit, Deploy & Live Verification (2026-06-19)
+
+The Plan Entitlements audit fix (§10) was committed, pushed, deployed, and verified end-to-end
+against the live backend.
+
+- **Committed/pushed:** backend `dda2459`, operator frontend `9fbf7e4`, umbrella `04ad5df`.
+- **Deployed:** backend via `railway up --service api` → Railway deployment `e6b0bad0` (SUCCESS,
+  live; previous deployment removed). Migration-free, so no DB migration was run. `/ready` is
+  healthy (`jobs: not_initialized` is expected — no pg-boss workers until Flow 3); `/openapi.json`
+  now exposes `package_key` + `entitlements`.
+- **Live smoke test (operator UI → live backend → live DB), all PASSED:**
+  - register (phone + recovery email, OTP `123456`) → 7-step onboarding → selected **Pro** →
+    go-live → dashboard. Backend persisted a real clinic (slug `local-smoke-test-77`), and
+    `package_key` flipped `free`→`pro` on go-live.
+  - `package_key` + `entitlements` are **served by the backend** — the localStorage session and a
+    direct `GET /v1/operator/clinics` both return the Pro catalog (not a client default).
+  - Survive **refresh** (reload keeps `pro`) and **re-login** (fresh OTP returns `pro`).
+  - **Enforcement:** `POST /v1/operator/clinics/{id}/branches` (2nd branch on Pro, cap 1) →
+    `403 forbidden` + `details:[{field:"branch",reason:"package_limit:1"}]`; no row written.
+
+### Known issues / handover (2026-06-19)
+
+- ⚠️ **Operator Vercel deployment is STALE.** `https://frontend3yadtioperator.vercel.app` still
+  serves the pre-integration **mock** build (makes no backend calls; onboarding returns the mock
+  `sunshine` clinic; only `3yadti.op.pkg` in localStorage). The operator push (`9fbf7e4`) did not
+  produce a fresh Vercel build, so the smoke test above was run against the current wired build
+  served locally on `:3001`. **Action: check the operator Vercel project's connected branch /
+  auto-deploy and redeploy `9fbf7e4`.** (The consumer Vercel deploy IS current.)
+- Backend CORS (`src/app.ts`) allowlists only `http://localhost:3000` / `:3001` — local frontends
+  must run on those ports to call the live backend; production domains are not yet allowlisted.
+- A labeled test tenant `local-smoke-test-77` (tenant `55e32ce8-f9e1-4b99-afba-78dc71d99c4c`,
+  owner phone `+201155500077`) was left in the live DB at Ahmed's request; scoped cleanup SQL is
+  available.
+
+### Next step (unchanged)
+
+Flow 3 — Patient Booking Funnel (see §9). Start from the current committed/pushed state.
