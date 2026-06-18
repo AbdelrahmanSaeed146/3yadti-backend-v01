@@ -6,6 +6,8 @@ Last updated: 2026-06-18
 
 Flow 1 operator authentication and clinic onboarding is implemented, deployed, and integrated with the operator frontend. Flow 2 Public Discovery Pages is implemented, deployed, and integrated with the consumer frontend. Before starting Flow 3, we corrected the core specialty business rule so clinic specialties are derived from active doctors/services instead of manual clinic profile selections.
 
+After manual testing, we also fixed a registration UX issue in the operator frontend: verified phone/recovery email can now be edited before account creation, and Arabic auth screens no longer show raw English backend error messages. The operator frontend fix has been pushed, but Codex did not deploy it; Ahmed will deploy the frontend manually.
+
 This checkpoint is the handover state for continuing backend implementation without re-discovering the context.
 
 ## 2. Business Model We Agreed On
@@ -40,9 +42,10 @@ This checkpoint is the handover state for continuing backend implementation with
 
 Latest pushed commits at this checkpoint:
 
-- Backend repo: `000bb86` - `feat: add public discovery flow`
+- Backend repo: `8647704` - `fix: handle duplicate recovery email`
+- Operator frontend repo: `e8d3b29` - `fix: localize auth errors and allow register edits`
 - Consumer frontend repo: `9a15422` - `feat: integrate public discovery pages`
-- Umbrella repo pointer update: `1f3c095` - `chore: update flow 2 public discovery pointers`
+- Umbrella repo pointer update: `6f298a2` - `chore: update operator auth fix pointer`
 
 ## 4. What Is Being Changed Now
 
@@ -84,6 +87,7 @@ Backend API/service contracts:
 
 Backend tests:
 
+- `tests/auth-flow.test.ts`
 - `tests/operator-onboarding.test.ts`
 - `tests/public-discovery.test.ts`
 
@@ -97,6 +101,13 @@ Operator frontend onboarding:
 
 - `app/(auth)/onboarding/page.tsx`
 - `lib/api/client.ts`
+
+Operator frontend auth UX fixes:
+
+- `app/(auth)/register/page.tsx`
+- `app/(auth)/login/page.tsx`
+- `app/(auth)/login/verify/page.tsx`
+- `lib/api/errors.ts`
 
 Operator frontend testing/support fixes included in the same frontend checkpoint:
 
@@ -115,26 +126,31 @@ Operator frontend testing/support fixes included in the same frontend checkpoint
 - Real doctor invite acceptance/profile completion remains a later team/settings slice; current onboarding can create doctors and owner-as-doctor records directly.
 - Flow 2 Public Discovery Pages are implemented locally for clinic page, doctor page, availability summary, and clinic report intake.
 - Generated OpenAPI client is still not in use by the frontend. The current integration uses a small handwritten client and must eventually be replaced by generated client output to reduce drift.
+- Operator frontend auth UX fix is pushed but not deployed by Codex. Ahmed will deploy it manually.
 
 ## 7. Validation Done
 
 Backend:
 
 - `npm run typecheck` passed locally.
-- `railway run --service api npm run db:migrate` applied migrations through `0008_doctor_derived_specialties.sql`.
-- `railway run --service api npx vitest run tests/operator-onboarding.test.ts tests/public-discovery.test.ts` passed: 2 test files, 8 tests.
-- `railway run --service api npm test` passed: 7 test files, 21 tests.
 - `npm run build` passed locally.
-- Railway deployment `d53593d5-add6-4697-bfe4-60f70ca9897f` succeeded.
+- `railway run --service api npm run db:migrate` applied migrations through `0008_doctor_derived_specialties.sql`.
+- `railway run --service api npx vitest run tests/auth-flow.test.ts` passed after adding duplicate recovery-email regression coverage.
+- `railway run --service api npx vitest run tests/operator-onboarding.test.ts tests/public-discovery.test.ts` passed: 2 test files, 8 tests.
+- `railway run --service api npm test` passed: 7 test files, 22 tests.
+- Railway deployment `845f56a7-ccf3-48aa-8d8e-dc307824a6d4` succeeded for the duplicate recovery-email fix.
 - Live `/ready` returned `status: ready`.
 - Live `/openapi.json` includes public discovery endpoints and doctor specialty fields.
 
 Frontend:
 
-- `npm run lint` passed.
-- `npm run build` passed.
+- Operator frontend `npm run lint` passed after the register/auth UX fix.
+- Operator frontend `npm run build` passed after the register/auth UX fix.
 - Local app responded at `http://localhost:3000`.
 - Browser smoke test confirmed onboarding and public pages render with no console errors.
+- Manual browser test confirmed the register page can edit verified phone and recovery email before account creation.
+- Manual browser test confirmed Arabic auth/register error messages no longer leak raw English API messages.
+- Consumer frontend `npm run lint` and `npm run build` passed for Flow 2 public discovery integration.
 
 Live multi-specialty scenario tested:
 
@@ -182,10 +198,13 @@ Known Flow 2 limitations:
 
 ## 9. Next Step
 
-Next implementation step after this correction is tested, committed, pushed, migrated, and deployed:
+Next implementation step:
+
+1. Ahmed may manually deploy the already-pushed operator frontend auth UX fix.
+2. Then continue backend implementation with:
 
 ```text
 Flow 3 - Patient Booking Funnel
 ```
 
-Start Flow 3 only after this specialty-source correction is committed, pushed, deployed, and the live public clinic smoke check confirms doctor-derived specialty filters.
+Flow 3 should start from the current committed/pushed state. Do not treat the booking funnel as implemented yet; Flow 3 is where real slots, holds, patient OTP, confirmation, appointment creation, manage token creation, and booking conflict handling begin.
