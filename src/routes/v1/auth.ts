@@ -2,6 +2,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 
 import { authenticatedAccount, registerOperator, requestOtp, requestRecoveryEmail, verifyOtp } from "../../auth/service.js";
 import { normalizeOtpCode, normalizePhoneToE164 } from "../../auth/phone.js";
+import { EntitlementsSchema, PackageKeySchema, entitlementsResponse } from "../../billing/entitlements.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
 
@@ -40,6 +41,8 @@ const MembershipSchema = z.object({
   display_name: z.string(),
   role_key: z.string(),
   status: z.string(),
+  package_key: PackageKeySchema,
+  entitlements: EntitlementsSchema,
 });
 
 const AccountResponseSchema = z.object({
@@ -310,6 +313,8 @@ export function membershipResponse(memberships: Awaited<ReturnType<typeof authen
     display_name: membership.displayName,
     role_key: membership.roleKey,
     status: membership.status,
+    package_key: entitlementsResponse(membership.packageKey).package_key,
+    entitlements: entitlementsResponse(membership.packageKey),
   }));
 }
 

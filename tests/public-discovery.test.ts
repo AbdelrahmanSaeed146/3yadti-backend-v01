@@ -42,6 +42,9 @@ describeWithDb("public discovery flow", () => {
     serviceId = service.id;
     await mapDoctorServices(ownerToken, tenantId, doctor.id, serviceId);
     await replaceAvailability(ownerToken, tenantId, doctor.id, branch.id);
+    // Pro plan: this suite adds a second (dermatology) doctor after go-live, which the
+    // Free 1-doctor seat cap would otherwise block.
+    await saveSubscriptionPlan(ownerToken, tenantId, "pro");
     await completeOnboarding(ownerToken, tenantId);
   }, 30_000);
 
@@ -178,6 +181,17 @@ describeWithDb("public discovery flow", () => {
 
     expect(response.status).toBe(201);
     return created.clinic.tenant_id;
+  }
+
+  async function saveSubscriptionPlan(accessToken: string, clinicId: string, packageKey: "free" | "starter" | "pro" | "premium") {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/subscription-selection`, {
+      method: "PUT",
+      body: JSON.stringify({ package_key: packageKey, card_on_file: packageKey !== "free" }),
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
   }
 
   async function updateProfile(accessToken: string, clinicId: string) {

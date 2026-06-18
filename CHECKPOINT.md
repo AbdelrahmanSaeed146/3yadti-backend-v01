@@ -208,3 +208,38 @@ Flow 3 - Patient Booking Funnel
 ```
 
 Flow 3 should start from the current committed/pushed state. Do not treat the booking funnel as implemented yet; Flow 3 is where real slots, holds, patient OTP, confirmation, appointment creation, manage token creation, and booking conflict handling begin.
+
+## 10. Audit Fix — Plan Entitlements & Enforcement (2026-06-18)
+
+Audit finding: the selected package persisted to `tenants.package_key`, but nothing
+resolved it into features/limits and nothing enforced it (seat caps bypassable; the
+operator app read its tier from a client-only dev store). Brought plan application
+forward from Flow 9 with a minimal, migration-free slice:
+
+- `src/billing/entitlements.ts` — single source of truth mapping each package to
+  feature flags + seat limits (BRD §12.1 + doc 02 tier gates). Catalog-as-code for now;
+  Flow 9 moves it into `packages`/`package_features` tables without changing callers.
+- Seat caps enforced: `assertCanAddDoctor`/`assertCanAddBranch` on post-go-live creates,
+  `assertCountsWithinPlan` at `onboarding:complete` (the plan is the last wizard step, so
+  per-create caps would trap onboarding). Package-limit denial = `403 forbidden` with a
+  `package_limit:<cap>` detail for the UI to map to an upgrade prompt.
+- Active plan + resolved `entitlements` now returned on the onboarding clinic object and
+  on every membership/clinic response (login, `/me`, `GET /operator/clinics`) — the
+  backend-authoritative source the operator app should consume instead of the dev store.
+- No schema/migration change (reads existing `tenants.package_key`). Payment still assumed
+  successful: a selected paid plan is active immediately.
+- Tests: `tests/entitlements.test.ts` (unit, always runs) + a Free-cap go-live scenario in
+  `tests/operator-onboarding.test.ts` (DB-gated). Local: typecheck + build + `npm test`
+  green (13 passed, DB suites skip without `DATABASE_URL`). DB-gated assertions still need
+  a `railway run --service api npm test` (or local Postgres) to execute.
+
+Frontend (operator) — DONE in the same audit:
+- `lib/dev/package.tsx` now sources `usePackage().pkg` + `entitlements` from the active clinic's
+  backend membership (session `package_key`/`entitlements`, selected by the `[clinic]` route slug),
+  defaulting to Free — no longer the hardcoded-"pro" localStorage toggle. All 11 `atLeast()` gate
+  sites (guard, nav, today, services, settings, subscription, m-touch, etc.) now follow the real plan.
+- `lib/api/client.ts` `ClinicMembership` carries `package_key` + `entitlements` (optional for old cache).
+- `app/(auth)/onboarding/page.tsx` refreshes stored memberships after go-live (instead of seeding the
+  client toggle) so the selected plan is live on `/today`.
+- Dev toolbar kept as a dev-only override under a separate key (`3yadti.op.pkg.dev`); hidden in prod.
+- Verified: `tsc --noEmit`, `eslint`, `next build` all green. Browser validation still recommended.

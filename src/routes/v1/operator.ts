@@ -2,6 +2,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 
 import { authenticatedAccount, createOperatorClinic, listOperatorClinics } from "../../auth/service.js";
 import { normalizePhoneToE164 } from "../../auth/phone.js";
+import { EntitlementsSchema, PackageKeySchema, entitlementsResponse } from "../../billing/entitlements.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
 import { accountUser, membershipResponse } from "./auth.js";
@@ -24,6 +25,8 @@ const ClinicSchema = z.object({
   display_name: z.string(),
   role_key: z.string(),
   status: z.string(),
+  package_key: PackageKeySchema,
+  entitlements: EntitlementsSchema,
 });
 
 const OperatorAccountResponseSchema = z.object({
@@ -154,5 +157,7 @@ function createdClinicResponse(clinic: Awaited<ReturnType<typeof createOperatorC
     display_name: clinic.displayName,
     role_key: clinic.roleKey,
     status: clinic.status,
+    package_key: entitlementsResponse(clinic.packageKey).package_key,
+    entitlements: entitlementsResponse(clinic.packageKey),
   };
 }

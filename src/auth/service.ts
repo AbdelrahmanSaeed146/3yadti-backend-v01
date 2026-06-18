@@ -253,6 +253,7 @@ async function insertOperatorClinic(db: Db, input: CreateOperatorClinicInput) {
       displayName: input.displayName,
       roleKey: "owner",
       status: "active",
+      packageKey: "free",
     };
   });
 }
@@ -524,6 +525,7 @@ async function membershipRows(db: DbTransaction) {
       displayName: tenants.displayName,
       roleKey: clinicMemberships.roleKey,
       status: clinicMemberships.status,
+      packageKey: tenants.packageKey,
     })
     .from(clinicMemberships)
     .innerJoin(tenants, eq(tenants.id, clinicMemberships.tenantId))

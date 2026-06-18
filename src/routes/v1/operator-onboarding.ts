@@ -2,6 +2,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 
 import { authenticatedAccount } from "../../auth/service.js";
 import { normalizePhoneToE164 } from "../../auth/phone.js";
+import { EntitlementsSchema, entitlementsResponse } from "../../billing/entitlements.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
 import {
@@ -120,6 +121,7 @@ const ClinicSetupSchema = z.object({
   package_key: PackageKeySchema,
   promo_code: z.string().nullable(),
   card_on_file: z.boolean(),
+  entitlements: EntitlementsSchema,
   onboarding_completed_at: z.string().datetime().nullable(),
 });
 
@@ -531,6 +533,7 @@ function onboardingResponse(status: Awaited<ReturnType<typeof onboardingStatus>>
       package_key: packageKeyResponse(status.packageKey),
       promo_code: status.promoCode,
       card_on_file: status.cardOnFile,
+      entitlements: entitlementsResponse(status.packageKey),
       onboarding_completed_at: status.onboardingCompletedAt?.toISOString() ?? null,
     },
     is_complete: status.isComplete,
@@ -557,6 +560,7 @@ function clinicResponse(clinic: Awaited<ReturnType<typeof updateClinicProfile>>)
     package_key: packageKeyResponse(clinic.packageKey),
     promo_code: clinic.promoCode,
     card_on_file: clinic.cardOnFile,
+    entitlements: entitlementsResponse(clinic.packageKey),
     onboarding_completed_at: clinic.onboardingCompletedAt?.toISOString() ?? null,
   };
 }

@@ -13,6 +13,7 @@ import {
   tenants,
 } from "../db/schema.js";
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
+import { assertCanAddBranch, assertCanAddDoctor, assertCountsWithinPlan } from "../billing/entitlements.js";
 import { ApiError } from "../http/errors.js";
 import {
   activeDoctorSpecialtyRows,
@@ -166,6 +167,9 @@ export async function completeOnboarding(db: Db, userId: string, clinicId: strin
       );
     }
 
+    const planRow = await tenantPlanRow(tx, clinicId);
+    assertCountsWithinPlan(planRow.packageKey, { doctors: counts.doctorCount, branches: counts.branchCount });
+
     await tx.update(tenants).set({ onboardingCompletedAt: new Date(), updatedAt: new Date() }).where(eq(tenants.id, clinicId));
     const tenantRows = await tx.select().from(tenants).where(eq(tenants.id, clinicId)).limit(1);
     const tenant = tenantRows[0]!;
@@ -204,6 +208,12 @@ export async function listBranches(db: Db, userId: string, clinicId: string) {
 export async function createBranch(db: Db, userId: string, clinicId: string, input: CreateBranchInput) {
   return handleUniqueConflict(async () =>
     withSetupAccess(db, userId, clinicId, async (tx) => {
+      const plan = await tenantPlanRow(tx, clinicId);
+
+      if (plan.onboardingCompletedAt) {
+        assertCanAddBranch(plan.packageKey, await activeCount(tx, branches));
+      }
+
       const primary = input.isPrimary || (await activeCount(tx, branches)) === 0;
       const insertedBranches = await tx.insert(branches).values({ ...input, tenantId: clinicId, isPrimary: primary }).returning();
       return insertedBranches[0]!;
@@ -221,6 +231,12 @@ export async function listDoctors(db: Db, userId: string, clinicId: string) {
 export async function createDoctor(db: Db, userId: string, clinicId: string, input: CreateDoctorInput) {
   return handleUniqueConflict(async () =>
     withSetupAccess(db, userId, clinicId, async (tx) => {
+      const plan = await tenantPlanRow(tx, clinicId);
+
+      if (plan.onboardingCompletedAt) {
+        assertCanAddDoctor(plan.packageKey, await activeCount(tx, doctors));
+      }
+
       const specialtySlugs = specialtySlugsFromInput({ specialtySlugs: input.specialtySlugs, legacySpecialty: input.specialty });
       const specialty = input.specialty ?? input.primarySpecialtySlug ?? specialtySlugs[0];
       const insertedDoctors = await tx
@@ -332,6 +348,16 @@ async function activeMembership(db: Db, userId: string, clinicId: string) {
 
 function canManageSetup(roleKey: string) {
   return roleKey === "owner" || roleKey === "manager";
+}
+
+async function tenantPlanRow(tx: DbTransaction, clinicId: string) {
+  const rows = await tx
+    .select({ packageKey: tenants.packageKey, onboardingCompletedAt: tenants.onboardingCompletedAt })
+    .from(tenants)
+    .where(eq(tenants.id, clinicId))
+    .limit(1);
+
+  return rows[0]!;
 }
 
 async function handleUniqueConflict<T>(operation: () => Promise<T>) {

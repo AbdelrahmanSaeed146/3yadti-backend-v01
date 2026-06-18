@@ -129,6 +129,51 @@ describeWithDb("operator onboarding flow", () => {
     expect(response.status).toBe(404);
   });
 
+  it("blocks go-live when doctor count exceeds the selected plan, and unblocks after upgrade", async () => {
+    const capSlug = `cap-${randomUUID().slice(0, 8)}`;
+    const capTenantId = await createClinic(ownerToken, capSlug);
+
+    try {
+      // Free plan selected up front. Two doctors created during onboarding are allowed
+      // (per-create caps would trap the wizard); the plan is enforced at go-live.
+      await saveSubscriptionPlan(ownerToken, capTenantId, "free");
+
+      const freeStatus = await getOnboarding(ownerToken, capTenantId);
+      expect(freeStatus.onboarding.clinic).toMatchObject({
+        package_key: "free",
+        entitlements: { features: { whatsapp_automation: false, waitlist: false }, limits: { max_doctors: 1, max_branches: 1 } },
+      });
+
+      const branch = await createBranch(ownerToken, capTenantId);
+      const firstDoctor = await createDoctor(ownerToken, capTenantId);
+      const secondDoctor = await createDoctor(ownerToken, capTenantId);
+      const service = await createService(ownerToken, capTenantId);
+      await mapDoctorServices(ownerToken, capTenantId, firstDoctor.id, service.id);
+      await mapDoctorServices(ownerToken, capTenantId, secondDoctor.id, service.id);
+      await replaceAvailability(ownerToken, capTenantId, firstDoctor.id, branch.id);
+
+      const blocked = await app.request(`/v1/operator/clinics/${capTenantId}/onboarding:complete`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      expect(blocked.status).toBe(403);
+      const blockedBody = (await blocked.json()) as { error: { code: string; details?: Array<{ field: string; reason: string }> } };
+      expect(blockedBody.error.code).toBe("forbidden");
+      expect(blockedBody.error.details).toContainEqual({ field: "doctor", reason: "package_limit:1" });
+
+      // Treat the paid plan as confirmed (payment assumed successful) → go-live succeeds.
+      await saveSubscriptionPlan(ownerToken, capTenantId, "pro");
+      await expect(completeOnboarding(ownerToken, capTenantId)).resolves.toMatchObject({
+        onboarding: {
+          is_complete: true,
+          clinic: { package_key: "pro", entitlements: { features: { waitlist: true, reports: true } } },
+        },
+      });
+    } finally {
+      await deleteTenant(pool, capTenantId);
+    }
+  }, 20_000);
+
   async function operatorToken(phoneE164: string) {
     const challengeResponse = await app.request("/v1/auth/otp/request", {
       method: "POST",
@@ -220,6 +265,17 @@ describeWithDb("operator onboarding flow", () => {
     const response = await app.request(`/v1/operator/clinics/${clinicId}/subscription-selection`, {
       method: "PUT",
       body: JSON.stringify({ package_key: "pro", promo_code: "FOUNDING100", card_on_file: true }),
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    });
+
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  async function saveSubscriptionPlan(accessToken: string, clinicId: string, packageKey: "free" | "starter" | "pro" | "premium") {
+    const response = await app.request(`/v1/operator/clinics/${clinicId}/subscription-selection`, {
+      method: "PUT",
+      body: JSON.stringify({ package_key: packageKey, card_on_file: packageKey !== "free" }),
       headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     });
 
