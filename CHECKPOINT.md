@@ -515,6 +515,26 @@ Frontend `tsc --noEmit`, `next build`, and `eslint` clean (one pre-existing unre
   (no field exists yet); returned as `null`, the UI shows its empty state.
 - Arrival `now_serving` + `payment_methods` (Flow 5 queue / per-clinic payment config) — unchanged.
 
+### Deployed 2026-06-19 (backend only)
+- Migrations **0010–0017** applied to the production Neon branch `br-gentle-smoke-aspc684i` via
+  `npm run db:migrate` (normal drizzle-kit path; **no stall** on the warm prod compute).
+  `drizzle.__drizzle_migrations` = 18; `/ready` → `migrations: ready`.
+- `railway up` → deploy `78d6c7d1` **SUCCESS** (commit `562dca3`, service `api`) at
+  `https://api-production-e127.up.railway.app`. `/health` ok; `/ready` all checks green.
+- **Deployed endpoint smoke: 12/13** (clinic onboarding → book → manage view/cancel → reschedule →
+  review create+GET+edit → profile enriched → /patient/me save → privacy toggle → mint manage-link +
+  foreign 404 → waitlist offer view+claim → change-phone double-OTP → arrival GET + QR-only 403 guard).
+  The one non-pass was the smoke harness's aggregate "4 bookings = 201" assertion: 1 of 4 rapid
+  same-patient same-day bookings returned the **legitimate Flow-3 confirm-time 422** (slot/overlap
+  re-check) — confirm is unchanged Flow-3 code, so NOT a Flow 4 deploy bug; booking itself works (other
+  bookings + the waitlist-claim booking all 201).
+- **Arrival check-in SUCCESS** is not remotely smoke-testable (needs the server's `JWT_SECRET` to mint a
+  matching QR-token hash); the QR-only **403 guard** + arrival GET are verified. Real check-in waits for
+  TestSprite/manual with a server-minted token.
+- **Smoke data:** created a throwaway clinic + 3 patients/5 users/appointments+review+waitlist, then
+  deleted (tenant cascade + patients/users/otp by phone). Independent recheck: **0 leftover** smoke
+  clinics / patient_phones / user_phones.
+
 ### Not yet (gated)
-Commit/push; production-branch migrate (0010–0015) + `railway up` + deployed verification (deploy allowed
-only after this report). Isolated branch `flow4-verify` (`br-steep-paper-asp8d90s`) used for all dev work.
+TestSprite frontend E2E (local frontend → this deployed backend) after a Claude Code restart. Vercel still
+untouched (frontend stays local).
