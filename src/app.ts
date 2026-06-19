@@ -25,7 +25,10 @@ export function createApp(options: AppOptions = {}) {
   app.use(
     "*",
     cors({
-      origin: ["http://localhost:3000", "http://localhost:3001"],
+      // localhost: operator (3000) + consumer (3001) dev. The deployed consumer app
+      // (Vercel) needs its origin allowlisted so the client-side booking funnel can
+      // call the backend in a browser (server-side SSR fetches aren't subject to CORS).
+      origin: ["http://localhost:3000", "http://localhost:3001", "https://frontend3yadti.vercel.app"],
       allowHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Tenant-Id", "X-Request-Id"],
       allowMethods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
       credentials: true,

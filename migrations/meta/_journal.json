@@ -64,6 +64,13 @@
       "when": 1781859600000,
       "tag": "0008_doctor_derived_specialties",
       "breakpoints": false
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1781946000000,
+      "tag": "0009_booking_funnel",
+      "breakpoints": false
     }
   ]
 }

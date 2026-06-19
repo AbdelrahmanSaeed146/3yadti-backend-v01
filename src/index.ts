@@ -6,11 +6,18 @@ import { createApp } from "./app.js";
 import { loadEnv } from "./config/env.js";
 import { createDb } from "./db/client.js";
 import { startBoss } from "./jobs/boss.js";
+import { setScheduler } from "./jobs/scheduler.js";
+import { registerBookingWorkers } from "./jobs/workers.js";
 import { createDbReadinessCheck } from "./system/readiness.js";
 
 const env = loadEnv();
 const { db, pool } = createDb(env.DATABASE_URL, { runtimeRole: env.DATABASE_RUNTIME_ROLE });
 const boss = env.NODE_ENV === "test" ? undefined : await startBoss(env.DATABASE_URL);
+
+if (boss) {
+  setScheduler(boss);
+  await registerBookingWorkers(boss, db);
+}
 const app = createApp({
   db,
   env,

@@ -1,6 +1,6 @@
 # Backend Checkpoint
 
-Last updated: 2026-06-19
+Last updated: 2026-06-19 (Flow 3 — see §12)
 
 ## 1. Current Goal
 
@@ -208,6 +208,114 @@ Flow 3 - Patient Booking Funnel
 ```
 
 Flow 3 should start from the current committed/pushed state. Do not treat the booking funnel as implemented yet; Flow 3 is where real slots, holds, patient OTP, confirmation, appointment creation, manage token creation, and booking conflict handling begin.
+
+## 12. Flow 3 — Patient Booking Funnel (implemented + DB-verified)
+
+Flow 3 is implemented (backend + consumer-frontend integration) and verified against a
+real Postgres (an isolated Neon branch cloned from production). The frontend funnel UI /
+wireframes / wording were NOT changed — only data sources + confirm-time actions were wired.
+
+### Implemented endpoints (all `/v1`, public / booking-session-token auth)
+
+- `POST /public/booking-sessions` — pin clinic+doctor, returns a signed session token + next_step.
+- `GET /public/booking-sessions/{id}` — session state (status, hold, etc.).
+- `GET /public/booking-sessions/{id}/slots?day&service_id[&branch_id]` — real slot grid.
+  **`service_id` is required**: the chosen service's `duration_minutes` drives the grid cadence
+  + block length (locked product rule "duration drives slot length + grid alignment").
+- `POST /public/booking-sessions/{id}/holds` — 10-min pencil hold (release-expired-then-insert
+  in one tx; 409 on conflict).
+- `DELETE /public/booking-sessions/{id}/holds/{hold_id}` — release a hold.
+- `PATCH /public/booking-sessions/{id}/patient` — save the patient/dependent draft + consent.
+- `POST /public/booking-sessions/{id}/otp/request` · `…/otp/verify` — booking OTP (reuses the
+  global OTP machinery, purpose `booking`, dev code `123456`).
+- `POST /public/booking-sessions/{id}/confirm` — atomic confirm; **requires `Idempotency-Key`
+  header** (428 if missing). Returns appointment_id, manage_token, ticket_number, price snapshot.
+- `POST /public/waitlist` — session-scoped waitlist join (Pro+; 402 on Free).
+
+Error contract: 402 `package_required`, 428 `precondition_required`, plus business `details[].reason`
+codes the consumer maps to modals — `person_overlap`/`slot_overlap` → M-OVERLAP,
+`booking_cap_exceeded` → M-CAP; `slot_taken`/`slot_held`/`expired`/`unavailable` → back to time grid.
+
+### Migration / database notes
+
+- `migrations/0009_booking_funnel.sql` — 15 tables (booking_sessions, appointment_holds,
+  appointments, appointment_state_events, appointment_manage_tokens, waitlist_entries,
+  waitlist_offers, notification_messages, whatsapp_ledger; global person tables patients/
+  patient_phones/dependents; non-RLS lookup patient_appointment_slots; patient_clinic_profiles,
+  patient_consents). RLS enable/force/policies on the 11 tenant tables; `app_runtime` grants.
+- **Slot exclusivity is a per-doctor time-RANGE `EXCLUDE` constraint**, not exact-start uniqueness:
+  `ex_appointments_active_range` / `ex_appointment_holds_active_range` on
+  `tstzrange(starts_at, ends_at)` (`[)` bounds) WITH `doctor_id =, branch_id =`. This requires the
+  **`btree_gist`** extension (`CREATE EXTENSION IF NOT EXISTS btree_gist;` at the top of 0009 —
+  trusted extension, creatable by the Neon branch owner). Subsumes the old exact-start unique indexes.
+- `availability_rules.slot_duration_minutes` (Flow 2) is now **vestigial for booking** — kept as
+  working-hours metadata; the service duration drives the grid. (Future Flow-2 cleanup: the ONB-06
+  wireframe has no slot-duration field; the operator input could be removed.)
+
+### Env vars
+
+- Backend (unchanged set): `DATABASE_URL`, `DATABASE_RUNTIME_ROLE=app_runtime`, `JWT_SECRET`,
+  `OTP_DEV_CODE=123456`, `NODE_ENV`, `WHATSAPP_DELIVERY_MODE=ledger`.
+- Consumer frontend (new): `NEXT_PUBLIC_BOOKING_DATA_MODE` — `real` (default; talks to the backend)
+  or `mock` (in-memory funnel for QA/demo rollback). Plus existing `NEXT_PUBLIC_API_BASE_URL`.
+
+### Test commands
+
+- No-DB: `npm run typecheck` · `npm run build` · `npm test` (DB-gated suites auto-skip without
+  `DATABASE_URL`).
+- DB-gated booking suite (remote DB needs a higher timeout):
+  `DATABASE_URL=<direct-branch-url> JWT_SECRET=<≥16ch> NODE_ENV=test OTP_DEV_CODE=123456 \
+   DATABASE_RUNTIME_ROLE=app_runtime npx vitest run --testTimeout=45000 --hookTimeout=120000`
+- Apply the migration to a DB: `DATABASE_URL=<direct-branch-url> npm run db:migrate`
+  (use the **direct**, non-pooled Neon endpoint — the `-c role=app_runtime` startup option and DDL
+  need a session connection, not the transaction pooler).
+
+### Verification done (isolated Neon branch `flow3-verify`, cloned from production)
+
+- `db:migrate` applied 0009 cleanly; verified `btree_gist`, both exclusion constraints, the Flow 3
+  tables, migration count 10, and that the old exact-start unique indexes are gone.
+- Backend `typecheck` + `build` green.
+- **Full suite: 9 files / 40 tests pass** (auth, operator-onboarding, public-discovery, entitlements,
+  booking-funnel + non-DB). Booking suite (10 tests) covers: session creation, real slot generation,
+  service-duration slot blocking (60-min service reserves its full range; the spanned 30-min slot is
+  unbookable → 409), hold + concurrent one-winner + expired-hold, slot-taken-after-confirm, OTP
+  request/verify, confirm + ticket + manage token, per-person cross-clinic overlap (422),
+  anti-hoarding cap (422), waitlist Pro 201 / Free 402.
+- **Bug found + fixed by the DB suite:** idempotent confirm replay returned 500 — the cached
+  `response_body` round-trips through JSONB so its Date fields came back as ISO strings, and the route
+  called `.toISOString()` on them. Fixed in `beginIdempotency` (revive `startsAt`/`endsAt` to Date on
+  the cached path). Single confirms were unaffected.
+- Test-harness fixes (not product changes): mid-test mutations of RLS-protected rows
+  (`appointment_holds`, `tenants`) and the ledger SELECT now run via a tenant-scoped helper
+  (`set_config('app.tenant_id', …)`); the dependent assertion join was corrected to match the real
+  model (the dependent patient carries the account-holder's phone).
+
+### Known limitations / open decisions
+
+- **Logged-in skip-OTP is deferred to Flow 4** (no patient login/JWT yet). Consumer real mode always
+  runs OTP; mock mode keeps the skip-OTP demo path. Branch preserved + commented.
+- **Waitlist join via the funnel stays on mock behavior** (flagged in code): the backend `joinWaitlist`
+  needs a verified OTP + full patient draft, but the funnel's phone-only waitlist step can't supply
+  that without a UI change. Needs a fuller waitlist form or a phone-first endpoint (likely with Flow 4).
+- **Bilingual names gap:** backend stores a single `name` for clinic/branch/service; Arabic users see
+  the operator's typed string in real mode. Flow 1/2 content-model gap, out of Flow 3 scope.
+- **Waitlist offer/claim loop** (`waitlist_offers`, `/w/[token]`) is Flow 4; Flow 3 does join + slot
+  freeing only.
+- 5 new bilingual consumer strings (loading/error/retry/slotTaken/genericError) were authored in فصحى
+  and should get a `rezrv-arabic-audit` / `writing-arabic-web-content` pass.
+- Timezone: the consumer sends the browser's local calendar date; the backend interprets it in the
+  clinic timezone (clinic tz not yet exposed publicly).
+
+### Deploy notes
+
+- There is **no separate dev database**: the Railway `production` env (service `api`, live at
+  `https://api-production-e127.up.railway.app`) reads the Neon project `3yadti` **`production` branch**
+  (`br-gentle-smoke-aspc684i`) — the only branch. Flows 0–2 were migrated onto it; Flow 3's additive
+  migration follows the same routine. Deploy is manual: `railway up --service api`.
+- Backend CORS now allowlists the consumer Vercel origin (`https://frontend3yadti.vercel.app`) so the
+  deployed client-side booking funnel can call the backend (added in `src/app.ts`).
+- First flow with **active pg-boss workers** (holds.release-expired + notifications.whatsapp); `/ready`
+  `jobs` should move off `not_initialized` once the deployed api boots them.
 
 ## 10. Audit Fix — Plan Entitlements & Enforcement (2026-06-18)
 

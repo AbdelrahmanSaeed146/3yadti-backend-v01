@@ -12,7 +12,9 @@ export type ErrorCode =
   | "conflict"
   | "rate_limited"
   | "validation_error"
-  | "internal_error";
+  | "internal_error"
+  | "package_required"
+  | "precondition_required";
 
 export type ApiErrorBody = {
   error: {
@@ -25,7 +27,7 @@ export type ApiErrorBody = {
 
 export class ApiError extends Error {
   constructor(
-    public readonly status: 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500,
+    public readonly status: 400 | 401 | 402 | 403 | 404 | 409 | 422 | 428 | 429 | 500,
     public readonly code: ErrorCode,
     message: string,
     public readonly details?: Array<{ field: string; reason: string }>,

@@ -209,7 +209,7 @@ export async function createPublicClinicReport(db: Db, input: PublicReportInput)
   });
 }
 
-async function listedTenantIdBySlug(db: Db, slug: string) {
+export async function listedTenantIdBySlug(db: Db, slug: string) {
   const rows = await db
     .select({ tenantId: publicClinicSlugs.tenantId })
     .from(publicClinicSlugs)

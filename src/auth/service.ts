@@ -280,7 +280,7 @@ export function authPurposeForSurface(surface: AuthSurface) {
   return surface === "operator" ? "operator_login" : "patient_login";
 }
 
-function otpHash(secret: string, challengeId: string, phoneE164: string, purpose: string, code: string) {
+export function otpHash(secret: string, challengeId: string, phoneE164: string, purpose: string, code: string) {
   return createHmac("sha256", secret).update(`${challengeId}:${phoneE164}:${purpose}:${code}`).digest("hex");
 }
 
@@ -298,7 +298,7 @@ export function normalizeEmail(rawEmail: string) {
   return email;
 }
 
-async function latestActiveChallenge(db: Db, phoneE164: string, purpose: string) {
+export async function latestActiveChallenge(db: Db, phoneE164: string, purpose: string) {
   const challengeRows = await db
     .select({ lockedUntil: otpChallenges.lockedUntil })
     .from(otpChallenges)
@@ -337,7 +337,7 @@ type CheckableChallenge = {
   attempts: number;
 };
 
-function ensureChallengeCanBeChecked(challenge: CheckableChallenge) {
+export function ensureChallengeCanBeChecked(challenge: CheckableChallenge) {
   const currentTime = new Date();
 
   if (challenge.consumedAt || challenge.expiresAt <= currentTime) {
@@ -353,7 +353,7 @@ function ensureChallengeCanBeChecked(challenge: CheckableChallenge) {
   }
 }
 
-async function recordOtpFailure(db: Db, challenge: typeof otpChallenges.$inferSelect) {
+export async function recordOtpFailure(db: Db, challenge: typeof otpChallenges.$inferSelect) {
   const nextAttempts = challenge.attempts + 1;
   const nextLockoutCount = nextAttempts >= maxOtpAttempts ? challenge.lockoutCount + 1 : challenge.lockoutCount;
   const lockedUntil = nextAttempts >= maxOtpAttempts ? lockoutExpiry(nextLockoutCount) : null;
@@ -396,7 +396,7 @@ async function ensureUserByPhone(db: Db, phoneE164: string, displayName = phoneE
   return db.transaction((tx) => ensureUserByPhoneInTransaction(tx, phoneE164, displayName));
 }
 
-async function ensureUserByPhoneInTransaction(tx: DbTransaction, phoneE164: string, displayName = phoneE164) {
+export async function ensureUserByPhoneInTransaction(tx: DbTransaction, phoneE164: string, displayName = phoneE164) {
   const existingUser = await userByPhone(tx, phoneE164);
 
   if (existingUser) {
