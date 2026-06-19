@@ -375,6 +375,11 @@ export const reviews = pgTable(
     clinicRating: integer("clinic_rating"),
     doctorRating: integer("doctor_rating"),
     body: text("body"),
+    // Flow 4: the patient rates the doctor and the place separately (PSS-07/09),
+    // so each comment is stored on its own column for a faithful edit round-trip;
+    // `body` stays the combined denormalized text the public clinic page reads.
+    doctorBody: text("doctor_body"),
+    clinicBody: text("clinic_body"),
     status: text("status").notNull().default("published"),
     // Patient may edit within this window (7 days); null = legacy/clinic-authored.
     editUntil: timestamp("edit_until", { withTimezone: true }),

@@ -14,7 +14,13 @@ import type { Db } from "../db/client.js";
 
 const REVIEW_EDIT_WINDOW_DAYS = 7; // review_edit_window_days (CONSTANTS_AND_ENUMS §1)
 
-type ReviewInput = { doctorRating?: number; clinicRating?: number; body?: string };
+type ReviewInput = { doctorRating?: number; clinicRating?: number; doctorBody?: string; clinicBody?: string };
+
+/** Combined denormalized text the public clinic page (Flow 2) renders. */
+function combineBody(doctorBody?: string | null, clinicBody?: string | null): string | null {
+  const parts = [doctorBody?.trim() ? `Doctor: ${doctorBody.trim()}` : "", clinicBody?.trim() ? `Clinic: ${clinicBody.trim()}` : ""].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
 
 /**
  * Reviews (Flow 4, partly Flow-5-coupled).
@@ -49,7 +55,9 @@ export async function createReview(db: Db, env: Env, rawToken: string, input: Re
           doctorId: appointment.doctorId,
           clinicRating: input.clinicRating ?? null,
           doctorRating: input.doctorRating ?? null,
-          body: input.body ?? null,
+          doctorBody: input.doctorBody?.trim() || null,
+          clinicBody: input.clinicBody?.trim() || null,
+          body: combineBody(input.doctorBody, input.clinicBody),
           status: "published",
           editUntil,
         })
@@ -99,20 +107,51 @@ export async function updateReview(db: Db, env: Env, rawToken: string, reviewId:
     await tx.insert(reviewEdits).values({
       tenantId,
       reviewId,
-      previous: { doctorRating: review.doctorRating, clinicRating: review.clinicRating, body: review.body },
+      previous: { doctorRating: review.doctorRating, clinicRating: review.clinicRating, doctorBody: review.doctorBody, clinicBody: review.clinicBody, body: review.body },
     });
+
+    // Merge incoming comment edits with the stored ones, then recompute the
+    // combined public `body` so the clinic page stays consistent.
+    const nextDoctorBody = input.doctorBody !== undefined ? input.doctorBody.trim() || null : review.doctorBody;
+    const nextClinicBody = input.clinicBody !== undefined ? input.clinicBody.trim() || null : review.clinicBody;
+    const bodyChanged = input.doctorBody !== undefined || input.clinicBody !== undefined;
 
     await tx
       .update(reviews)
       .set({
         ...(input.doctorRating !== undefined ? { doctorRating: input.doctorRating } : {}),
         ...(input.clinicRating !== undefined ? { clinicRating: input.clinicRating } : {}),
-        ...(input.body !== undefined ? { body: input.body } : {}),
+        ...(input.doctorBody !== undefined ? { doctorBody: nextDoctorBody } : {}),
+        ...(input.clinicBody !== undefined ? { clinicBody: nextClinicBody } : {}),
+        ...(bodyChanged ? { body: combineBody(nextDoctorBody, nextClinicBody) } : {}),
         updatedAt: new Date(),
       })
       .where(eq(reviews.id, reviewId));
 
     return { reviewId };
+  });
+}
+
+/** Load the review tied to a manage token's appointment (for the edit screen).
+ *  Returns null when the booking has no review yet. */
+export async function getReviewByToken(db: Db, env: Env, rawToken: string) {
+  const { tenantId, appointmentId } = await resolveManageToken(db, env, rawToken);
+
+  return runWithTenant(db, tenantId, async (tx) => {
+    const rows = await tx.select().from(reviews).where(eq(reviews.appointmentId, appointmentId)).limit(1);
+    const review = rows[0];
+    if (!review) {
+      return null;
+    }
+    return {
+      reviewId: review.id,
+      doctorRating: review.doctorRating,
+      clinicRating: review.clinicRating,
+      doctorBody: review.doctorBody,
+      clinicBody: review.clinicBody,
+      editUntil: review.editUntil,
+      editable: !!review.editUntil && review.editUntil.getTime() > Date.now(),
+    };
   });
 }
 

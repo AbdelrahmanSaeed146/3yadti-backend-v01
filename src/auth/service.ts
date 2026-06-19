@@ -111,6 +111,120 @@ export async function verifyOtp(db: Db, env: Env, input: VerifyOtpInput) {
   };
 }
 
+/* --------------------------- patient phone change --------------------------- */
+/* PRF-04 / M-PHONE — double OTP (old number + new number). The patient keeps the
+   same user account; only their phone moves. If the new number already belongs to
+   another account or patient, it's blocked (merging humans is a support job). */
+
+async function primaryUserPhone(db: Db, userId: string): Promise<string | null> {
+  const rows = await db
+    .select({ phoneE164: userPhones.phoneE164 })
+    .from(userPhones)
+    .where(and(eq(userPhones.userId, userId), eq(userPhones.isPrimary, true)))
+    .limit(1);
+  return rows[0]?.phoneE164 ?? null;
+}
+
+async function newPhoneIsTaken(db: Db, userId: string, newPhoneE164: string): Promise<boolean> {
+  const otherUser = await userByPhone(db, newPhoneE164);
+  if (otherUser && otherUser.id !== userId) {
+    return true;
+  }
+  // Also block if the number is attached to a different patient record.
+  const rows = await db.execute(sql`
+    SELECT 1 FROM patient_phones pp
+    JOIN patients p ON p.id = pp.patient_id
+    WHERE pp.phone_e164 = ${newPhoneE164} AND p.primary_user_id IS DISTINCT FROM ${userId}::uuid
+    LIMIT 1
+  `);
+  return (rows as unknown as { rows: unknown[] }).rows.length > 0;
+}
+
+export async function requestPhoneChange(db: Db, env: Env, userId: string, newPhoneE164: string) {
+  const currentPhone = await primaryUserPhone(db, userId);
+  if (!currentPhone) {
+    throw new ApiError(409, "conflict", "No phone on this account to change");
+  }
+  if (currentPhone === newPhoneE164) {
+    throw new ApiError(422, "validation_error", "That is already your number", [{ field: "phone", reason: "same_number" }]);
+  }
+  if (await newPhoneIsTaken(db, userId, newPhoneE164)) {
+    throw new ApiError(409, "conflict", "That number already belongs to another account. Please contact support.", [
+      { field: "phone", reason: "number_taken" },
+    ]);
+  }
+
+  const oldChallenge = await requestOtp(db, env, { phoneE164: currentPhone, surface: "patient", purpose: "patient_login" });
+  const newChallenge = await requestOtp(db, env, { phoneE164: newPhoneE164, surface: "patient", purpose: "patient_login" });
+
+  return {
+    oldChallengeId: oldChallenge.challengeId,
+    newChallengeId: newChallenge.challengeId,
+    expiresAt: newChallenge.expiresAt,
+    oldDelivery: oldChallenge.delivery,
+    newDelivery: newChallenge.delivery,
+  };
+}
+
+/** Verify a single OTP challenge code WITHOUT issuing a session (consumes it). */
+async function verifyChallengeCode(db: Db, env: Env, challengeId: string, code: string, expectedPhone: string) {
+  const challenge = await challengeById(db, challengeId);
+  if (!challenge || challenge.purpose !== "patient_login" || challenge.phoneE164 !== expectedPhone) {
+    throw new ApiError(401, "unauthenticated", "Invalid OTP challenge");
+  }
+  ensureChallengeCanBeChecked(challenge);
+  const expectedHash = otpHash(env.JWT_SECRET, challenge.id, challenge.phoneE164, challenge.purpose, code);
+  if (challenge.codeHash !== expectedHash) {
+    await recordOtpFailure(db, challenge);
+  }
+  await db.update(otpChallenges).set({ consumedAt: new Date() }).where(eq(otpChallenges.id, challenge.id));
+}
+
+export async function confirmPhoneChange(
+  db: Db,
+  env: Env,
+  userId: string,
+  input: { oldChallengeId: string; oldCode: string; newChallengeId: string; newCode: string },
+) {
+  const currentPhone = await primaryUserPhone(db, userId);
+  if (!currentPhone) {
+    throw new ApiError(409, "conflict", "No phone on this account to change");
+  }
+
+  const newChallenge = await challengeById(db, input.newChallengeId);
+  if (!newChallenge) {
+    throw new ApiError(401, "unauthenticated", "Invalid OTP challenge");
+  }
+  const newPhone = newChallenge.phoneE164;
+  if (newPhone === currentPhone) {
+    throw new ApiError(422, "validation_error", "That is already your number", [{ field: "phone", reason: "same_number" }]);
+  }
+  if (await newPhoneIsTaken(db, userId, newPhone)) {
+    throw new ApiError(409, "conflict", "That number already belongs to another account. Please contact support.", [
+      { field: "phone", reason: "number_taken" },
+    ]);
+  }
+
+  // Both codes must check out (old proves you hold the current line; new proves
+  // you hold the new line) before anything moves.
+  await verifyChallengeCode(db, env, input.oldChallengeId, input.oldCode, currentPhone);
+  await verifyChallengeCode(db, env, input.newChallengeId, input.newCode, newPhone);
+
+  await runWithUser(db, userId, async (tx) => {
+    await tx
+      .update(userPhones)
+      .set({ phoneE164: newPhone, verifiedAt: new Date() })
+      .where(and(eq(userPhones.userId, userId), eq(userPhones.isPrimary, true)));
+    // Keep the patient record's notification number in step (global table).
+    await tx.execute(sql`
+      UPDATE patient_phones SET phone_e164 = ${newPhone}, verified_at = now()
+      WHERE is_primary = true AND patient_id IN (SELECT id FROM patients WHERE primary_user_id = ${userId}::uuid)
+    `);
+  });
+
+  return { newPhone };
+}
+
 export async function requestRecoveryEmail(db: Db, env: Env, input: RequestRecoveryEmailInput) {
   if (input.surface !== "operator" || input.purpose !== "operator_recovery") {
     throw new ApiError(422, "validation_error", "Recovery email purpose does not match surface");

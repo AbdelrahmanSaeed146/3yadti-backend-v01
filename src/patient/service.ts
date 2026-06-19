@@ -1,9 +1,13 @@
 import { desc, eq, sql } from "drizzle-orm";
 
 import type { Db } from "../db/client.js";
-import { patientErasureRequests, patients } from "../db/schema.js";
+import type { Env } from "../config/env.js";
+import { appointmentManageTokens, patientErasureRequests, patients } from "../db/schema.js";
 import { type DbTransaction, runWithTenant } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
+import { generateOpaqueToken } from "../booking/tokens.js";
+
+const MANAGE_TOKEN_DAYS = 30;
 
 /**
  * Flow 4 patient self-service (cross-clinic).
@@ -70,6 +74,7 @@ export async function getPatientProfile(db: Db, userId: string) {
         past: [],
         dependents: dependentsList,
         clinics: [],
+        waitlists: [],
       };
     }
 
@@ -90,11 +95,20 @@ export async function getPatientProfile(db: Db, userId: string) {
         clinic_slug: string;
         clinic_name: string;
         doctor_name: string | null;
+        doctor_slug: string | null;
         service_name: string | null;
         branch_name: string | null;
         starts_at: string;
+        ends_at: string;
         state: string;
+        ticket_number: number | null;
         price_snapshot_egp: number | null;
+        review_id: string | null;
+        review_doctor_rating: number | null;
+        review_clinic_rating: number | null;
+        review_doctor_body: string | null;
+        review_clinic_body: string | null;
+        review_edit_until: string | null;
       }>;
     }).rows;
 
@@ -105,18 +119,48 @@ export async function getPatientProfile(db: Db, userId: string) {
       clinic_slug: r.clinic_slug,
       clinic_name: r.clinic_name,
       doctor_name: r.doctor_name ?? "",
+      // 3-tap "book again" pins the doctor at funnel entry.
+      doctor_slug: r.doctor_slug,
       service_name: r.service_name,
       branch_name: r.branch_name,
       starts_at: new Date(r.starts_at).toISOString(),
       state: r.state,
-      // Raw manage tokens are not recoverable from their hash; logged-in patients
-      // manage via this profile (appointment_id), not the opaque /m/{token} link.
-      manage_token: null,
+      ticket_number: r.ticket_number,
+      // Raw manage tokens are NOT recoverable from their hash and are never
+      // returned here; the logged-in patient mints a fresh authenticated manage
+      // link by appointment_id (POST /patient/appointments/{id}/manage-link).
       price_snapshot_egp: r.price_snapshot_egp,
+      // Doctor "instructions for patient" are written during the consultation
+      // (Flow 5) — there is no such field yet, so null (the UI shows its empty
+      // state). Not faked.
+      instructions: null as string | null,
+      review:
+        r.review_id !== null
+          ? {
+              review_id: r.review_id,
+              doctor_rating: r.review_doctor_rating,
+              clinic_rating: r.review_clinic_rating,
+              doctor_body: r.review_doctor_body,
+              clinic_body: r.review_clinic_body,
+              editable: r.review_edit_until !== null && new Date(r.review_edit_until).getTime() > now,
+            }
+          : null,
     });
 
     const upcoming = appts.filter((r) => ACTIVE.has(r.state) && new Date(r.starts_at).getTime() >= now).map(toVisit);
     const past = appts.filter((r) => !(ACTIVE.has(r.state) && new Date(r.starts_at).getTime() >= now)).map(toVisit);
+
+    const wlRes = await tx.execute(sql`SELECT * FROM fn_patient_waitlists(${idArray(ids.all)})`);
+    const waitlists = (wlRes as unknown as {
+      rows: Array<{ waitlist_id: string; clinic_name: string; doctor_name: string | null; preferred_date: string; position: number | null; status: string }>;
+    }).rows.map((r) => ({
+      waitlist_id: r.waitlist_id,
+      clinic_name: r.clinic_name,
+      doctor_name: r.doctor_name ?? "",
+      preferred_date: r.preferred_date,
+      position: r.position,
+      status: r.status,
+    }));
 
     return {
       patient: { id: ids.selfPatientId ?? "", display_name: ids.selfPatient?.displayName ?? "", dob: ids.selfPatient?.dob ?? null, gender: ids.selfPatient?.gender ?? null },
@@ -124,7 +168,77 @@ export async function getPatientProfile(db: Db, userId: string) {
       past,
       dependents: dependentsList,
       clinics,
+      waitlists,
     };
+  });
+}
+
+/**
+ * Mint a fresh authenticated manage link for an appointment the logged-in
+ * patient owns. Raw manage tokens can't be recovered from their hash, so the
+ * profile never returns them; instead the patient (proven owner via their
+ * patient-id array) gets a newly generated opaque token here. The original
+ * booking-confirmation link keeps working — `appointment_manage_tokens` allows
+ * more than one live token per appointment.
+ */
+export async function mintManageToken(db: Db, env: Env, userId: string, appointmentId: string): Promise<string> {
+  const ids = await patientIdsForUserViaDb(db, userId);
+  if (ids.all.length === 0) {
+    throw new ApiError(404, "not_found", "No patient profile found");
+  }
+
+  return db.transaction(async (tx) => {
+    const res = await tx.execute(
+      sql`SELECT tenant_id, ends_at FROM fn_patient_appointments(${idArray(ids.all)}) WHERE appointment_id = ${appointmentId}::uuid`,
+    );
+    const row = (res as unknown as { rows: Array<{ tenant_id: string; ends_at: string }> }).rows[0];
+    if (!row) {
+      throw new ApiError(404, "not_found", "Appointment not found");
+    }
+
+    const { raw, hash } = generateOpaqueToken(env.JWT_SECRET);
+    const expiresAt = new Date(new Date(row.ends_at).getTime() + MANAGE_TOKEN_DAYS * 24 * 60 * 60_000);
+
+    await runWithTenant(db, row.tenant_id, async (innerTx) => {
+      await innerTx.insert(appointmentManageTokens).values({
+        tenantId: row.tenant_id,
+        appointmentId,
+        tokenHash: hash,
+        expiresAt,
+      });
+    });
+
+    return raw;
+  });
+}
+
+/**
+ * Leave an active/offered waiting-list entry the logged-in patient owns
+ * (PRF-02 "leave anytime"). Ownership via the patient-id array; the entry's
+ * tenant comes from the SECURITY DEFINER reader, then the write runs under RLS.
+ */
+export async function leaveWaitlist(db: Db, userId: string, waitlistId: string): Promise<void> {
+  const ids = await patientIdsForUserViaDb(db, userId);
+  if (ids.all.length === 0) {
+    throw new ApiError(404, "not_found", "No patient profile found");
+  }
+
+  const res = await db.execute(
+    sql`SELECT tenant_id, status FROM fn_patient_waitlists(${idArray(ids.all)}) WHERE waitlist_id = ${waitlistId}::uuid`,
+  );
+  const row = (res as unknown as { rows: Array<{ tenant_id: string; status: string }> }).rows[0];
+  if (!row) {
+    throw new ApiError(404, "not_found", "Waiting-list entry not found");
+  }
+
+  await runWithTenant(db, row.tenant_id, async (tx) => {
+    // 'removed' is the same terminal status the decline-offer path uses for
+    // "leave the waiting list" (keeps the status vocabulary consistent).
+    await tx.execute(sql`
+      UPDATE waitlist_entries
+      SET status = 'removed', left_at = now()
+      WHERE id = ${waitlistId}::uuid AND tenant_id = ${row.tenant_id}::uuid AND patient_id = ANY(${idArray(ids.all)}) AND status IN ('active','offered')
+    `);
   });
 }
 

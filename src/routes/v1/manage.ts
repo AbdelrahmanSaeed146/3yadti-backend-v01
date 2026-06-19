@@ -3,7 +3,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
 import { cancelAppointment, getManageView, rescheduleAppointment, rescheduleOptions } from "../../manage/service.js";
-import { createReview, updateReview } from "../../reviews/service.js";
+import { createReview, getReviewByToken, updateReview } from "../../reviews/service.js";
 
 /**
  * Flow 4 manage-link routes — token in the URL is the capability (no login).
@@ -51,7 +51,22 @@ const RescheduleBody = z.object({ starts_at: z.string().datetime() });
 const ReviewBody = z.object({
   doctor_rating: z.number().int().min(1).max(5).optional(),
   clinic_rating: z.number().int().min(1).max(5).optional(),
-  body: z.string().trim().max(2000).optional(),
+  doctor_body: z.string().trim().max(2000).optional(),
+  clinic_body: z.string().trim().max(2000).optional(),
+});
+
+const ReviewDetailSchema = z.object({
+  review: z
+    .object({
+      review_id: z.string().uuid(),
+      doctor_rating: z.number().nullable(),
+      clinic_rating: z.number().nullable(),
+      doctor_body: z.string().nullable(),
+      clinic_body: z.string().nullable(),
+      edit_until: z.string().datetime().nullable(),
+      editable: z.boolean(),
+    })
+    .nullable(),
 });
 
 function json(content: z.ZodTypeAny, description: string) {
@@ -99,6 +114,15 @@ const rescheduleRoute = createRoute({
   },
 });
 
+const getReviewRoute = createRoute({
+  method: "get",
+  path: "/manage/{token}/review",
+  operationId: "patientGetReview",
+  tags: ["manage"],
+  request: { params: TokenParam },
+  responses: { 200: json(ReviewDetailSchema, "The review on this booking (null if none)") },
+});
+
 const createReviewRoute = createRoute({
   method: "post",
   path: "/manage/{token}/reviews",
@@ -143,13 +167,32 @@ export function createManageRoute(options: ManageRouteOptions) {
     return context.json(await rescheduleAppointment(db, env, token, body.starts_at));
   });
 
+  route.openapi(getReviewRoute, async (context) => {
+    const { token } = context.req.valid("param");
+    const review = await getReviewByToken(db, env, token);
+    return context.json({
+      review: review
+        ? {
+            review_id: review.reviewId,
+            doctor_rating: review.doctorRating,
+            clinic_rating: review.clinicRating,
+            doctor_body: review.doctorBody,
+            clinic_body: review.clinicBody,
+            edit_until: review.editUntil ? review.editUntil.toISOString() : null,
+            editable: review.editable,
+          }
+        : null,
+    });
+  });
+
   route.openapi(createReviewRoute, async (context) => {
     const { token } = context.req.valid("param");
     const body = context.req.valid("json");
     const result = await createReview(db, env, token, {
       ...(body.doctor_rating !== undefined ? { doctorRating: body.doctor_rating } : {}),
       ...(body.clinic_rating !== undefined ? { clinicRating: body.clinic_rating } : {}),
-      ...(body.body !== undefined ? { body: body.body } : {}),
+      ...(body.doctor_body !== undefined ? { doctorBody: body.doctor_body } : {}),
+      ...(body.clinic_body !== undefined ? { clinicBody: body.clinic_body } : {}),
     });
     return context.json({ review_id: result.reviewId, edit_until: result.editUntil.toISOString() }, 201);
   });
@@ -160,7 +203,8 @@ export function createManageRoute(options: ManageRouteOptions) {
     await updateReview(db, env, token, review_id, {
       ...(body.doctor_rating !== undefined ? { doctorRating: body.doctor_rating } : {}),
       ...(body.clinic_rating !== undefined ? { clinicRating: body.clinic_rating } : {}),
-      ...(body.body !== undefined ? { body: body.body } : {}),
+      ...(body.doctor_body !== undefined ? { doctorBody: body.doctor_body } : {}),
+      ...(body.clinic_body !== undefined ? { clinicBody: body.clinic_body } : {}),
     });
     return context.json({ review_id });
   });

@@ -202,7 +202,7 @@ describeWithDb("Flow 4 — manage, profile, waitlist, reviews, arrival", () => {
     // Flow 5 will set Seen via the operator queue; here we force it (test-only).
     await adminExec("update appointments set state = 'Seen' where id = $1", [booking.appointmentId]);
 
-    const created = await review(booking.manageToken, { doctor_rating: 5, clinic_rating: 4, body: "Great" });
+    const created = await review(booking.manageToken, { doctor_rating: 5, clinic_rating: 4, doctor_body: "Great doctor", clinic_body: "Nice place" });
     expect(created.status).toBe(201);
     const reviewId = created.body.review_id as string;
 
@@ -210,14 +210,23 @@ describeWithDb("Flow 4 — manage, profile, waitlist, reviews, arrival", () => {
     expect(duplicate.status).toBe(409);
     expect(duplicate.body.error?.details?.[0]).toMatchObject({ reason: "already_reviewed" });
 
+    // GET the review (powers the edit screen) — separate doctor/clinic comments.
+    const fetched = await app.request(`/v1/manage/${booking.manageToken}/review`);
+    expect(fetched.status).toBe(200);
+    const fetchedBody = (await fetched.json()) as { review: { review_id: string; doctor_body: string; clinic_body: string; editable: boolean } | null };
+    expect(fetchedBody.review).toMatchObject({ review_id: reviewId, doctor_body: "Great doctor", clinic_body: "Nice place", editable: true });
+
     const edit = await app.request(`/v1/manage/${booking.manageToken}/reviews/${reviewId}`, {
       method: "PATCH",
-      body: JSON.stringify({ doctor_rating: 4 }),
+      body: JSON.stringify({ doctor_rating: 4, doctor_body: "Edited note" }),
       headers: { "Content-Type": "application/json" },
     });
     expect(edit.status).toBe(200);
-    const edited = await adminExec("select doctor_rating from reviews where id = $1", [reviewId]);
-    expect((edited.rows[0] as { doctor_rating: number }).doctor_rating).toBe(4);
+    const edited = await adminExec("select doctor_rating, doctor_body, body from reviews where id = $1", [reviewId]);
+    expect((edited.rows[0] as { doctor_rating: number; doctor_body: string; body: string }).doctor_rating).toBe(4);
+    expect((edited.rows[0] as { doctor_body: string }).doctor_body).toBe("Edited note");
+    // The combined public `body` is recomputed from the split comments.
+    expect((edited.rows[0] as { body: string }).body).toContain("Edited note");
   });
 
   /* -------------------------------- Slice 4 -------------------------------- */
@@ -291,6 +300,113 @@ describeWithDb("Flow 4 — manage, profile, waitlist, reviews, arrival", () => {
     });
     expect(checkIn.status).toBe(200);
     expect(((await checkIn.json()) as { state: string }).state).toBe("CheckedIn");
+  });
+
+  /* --------------------- Blocker follow-ups (profile/me) --------------------- */
+
+  it("profile enriches visits (doctor slug, ticket) and mint-manage-link resolves to the booking", async () => {
+    const phone = trackPhone(uniquePhone());
+    const booking = await bookAppointment(phone, 0);
+    const token = await patientToken(phone);
+
+    const profile = await app.request("/v1/patient/profile", { headers: { Authorization: `Bearer ${token}` } });
+    expect(profile.status).toBe(200);
+    const body = (await profile.json()) as {
+      upcoming: Array<{ appointment_id: string; doctor_slug: string | null; ticket_number: number | null }>;
+      waitlists: unknown[];
+    };
+    const mine = body.upcoming.find((v) => v.appointment_id === booking.appointmentId);
+    expect(mine).toBeDefined();
+    expect(mine!.doctor_slug).toEqual(expect.any(String));
+    expect(Array.isArray(body.waitlists)).toBe(true);
+
+    // Mint an authenticated manage link by appointment id (no raw token in the profile).
+    const mint = await app.request(`/v1/patient/appointments/${booking.appointmentId}/manage-link`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(mint.status).toBe(201);
+    const minted = (await mint.json()) as { token: string };
+    const view = await manageView(minted.token);
+    expect(view.status).toBe(200);
+    expect(view.body.appointment_id).toBe(booking.appointmentId);
+
+    // A foreign / unowned appointment id leaks nothing → 404.
+    const foreign = await app.request(`/v1/patient/appointments/${randomUUID()}/manage-link`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(foreign.status).toBe(404);
+  });
+
+  it("review status surfaces on the profile's past visits", async () => {
+    const phone = trackPhone(uniquePhone());
+    const booking = await bookAppointment(phone, 0);
+    await adminExec("update appointments set state = 'Seen' where id = $1", [booking.appointmentId]);
+    const created = await review(booking.manageToken, { doctor_rating: 5, doctor_body: "Thorough" });
+    expect(created.status).toBe(201);
+
+    const token = await patientToken(phone);
+    const profile = await app.request("/v1/patient/profile", { headers: { Authorization: `Bearer ${token}` } });
+    const body = (await profile.json()) as { past: Array<{ appointment_id: string; review: { doctor_rating: number; editable: boolean } | null }> };
+    const seen = body.past.find((v) => v.appointment_id === booking.appointmentId);
+    expect(seen?.review).toMatchObject({ doctor_rating: 5, editable: true });
+  });
+
+  it("changes the patient phone with double OTP (old + new)", async () => {
+    const phoneA = trackPhone(uniquePhone());
+    const phoneB = trackPhone(uniquePhone());
+    const token = await patientToken(phoneA);
+
+    const request = await app.request("/v1/patient/phone-change/request", {
+      method: "POST",
+      body: JSON.stringify({ new_phone: phoneB }),
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    });
+    expect(request.status).toBe(201);
+    const ch = (await request.json()) as { old_challenge_id: string; new_challenge_id: string };
+
+    const confirm = await app.request("/v1/patient/phone-change/confirm", {
+      method: "POST",
+      body: JSON.stringify({ old_challenge_id: ch.old_challenge_id, old_code: env.OTP_DEV_CODE, new_challenge_id: ch.new_challenge_id, new_code: env.OTP_DEV_CODE }),
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    });
+    expect(confirm.status).toBe(200);
+    expect(((await confirm.json()) as { new_phone: string }).new_phone).toBe(phoneB);
+
+    const moved = await pool.query("select 1 from user_phones where phone_e164 = $1 and is_primary = true", [phoneB]);
+    expect(moved.rowCount).toBe(1);
+  });
+
+  it("leaves a waiting-list entry the patient owns", async () => {
+    const phone = trackPhone(uniquePhone());
+    const day2 = new Date(Date.now() + 4 * 86_400_000).toISOString().slice(0, 10);
+    const session = await createSession(doctorId);
+    await patchPatient(session, phone, "Leaver");
+    await requestOtp(session);
+    await verifyOtp(session);
+    const join = await app.request("/v1/public/waitlist", {
+      method: "POST",
+      body: JSON.stringify({ session_id: session.sessionId, preferred_date: day2 }),
+      headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "application/json" },
+    });
+    expect(join.status).toBe(201);
+
+    const token = await patientToken(phone);
+    const before = await app.request("/v1/patient/profile", { headers: { Authorization: `Bearer ${token}` } });
+    const beforeBody = (await before.json()) as { waitlists: Array<{ waitlist_id: string }> };
+    const entry = beforeBody.waitlists[0];
+    expect(entry).toBeDefined();
+
+    const leave = await app.request(`/v1/patient/waitlists/${entry!.waitlist_id}/leave`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(leave.status).toBe(200);
+
+    const after = await app.request("/v1/patient/profile", { headers: { Authorization: `Bearer ${token}` } });
+    const afterBody = (await after.json()) as { waitlists: Array<{ waitlist_id: string }> };
+    expect(afterBody.waitlists.some((w) => w.waitlist_id === entry!.waitlist_id)).toBe(false);
   });
 
   /* ------------------------------- helpers ------------------------------- */

@@ -1,6 +1,6 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 
-import { authenticatedAccount, requestOtp, verifyOtp } from "../../auth/service.js";
+import { authenticatedAccount, confirmPhoneChange, requestOtp, requestPhoneChange, verifyOtp } from "../../auth/service.js";
 import { normalizeOtpCode, normalizePhoneToE164 } from "../../auth/phone.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
@@ -9,6 +9,8 @@ import {
   eraseFromAllClinics,
   eraseFromClinic,
   getPatientProfile,
+  leaveWaitlist,
+  mintManageToken,
   updatePatientDetails,
   updatePatientPrivacy,
 } from "../../patient/service.js";
@@ -68,17 +70,41 @@ const SessionResponseSchema = z.object({
 
 /* ----------------------------- profile schemas ----------------------------- */
 
+const ReviewStatusSchema = z
+  .object({
+    review_id: z.string().uuid(),
+    doctor_rating: z.number().nullable(),
+    clinic_rating: z.number().nullable(),
+    doctor_body: z.string().nullable(),
+    clinic_body: z.string().nullable(),
+    editable: z.boolean(),
+  })
+  .nullable();
+
 const VisitSchema = z.object({
   appointment_id: z.string().uuid(),
   clinic_slug: z.string(),
   clinic_name: z.string(),
   doctor_name: z.string(),
+  doctor_slug: z.string().nullable(),
   service_name: z.string().nullable(),
   branch_name: z.string().nullable(),
   starts_at: z.string().datetime(),
   state: z.string(),
-  manage_token: z.string().nullable(),
+  ticket_number: z.number().nullable(),
   price_snapshot_egp: z.number().nullable(),
+  // Doctor "instructions for patient" come from the consultation (Flow 5); null today.
+  instructions: z.string().nullable(),
+  review: ReviewStatusSchema,
+});
+
+const WaitlistEntrySchema = z.object({
+  waitlist_id: z.string().uuid(),
+  clinic_name: z.string(),
+  doctor_name: z.string(),
+  preferred_date: z.string(),
+  position: z.number().nullable(),
+  status: z.string(),
 });
 
 const ProfileResponseSchema = z.object({
@@ -96,6 +122,25 @@ const ProfileResponseSchema = z.object({
       erased: z.boolean(),
     }),
   ),
+  waitlists: z.array(WaitlistEntrySchema),
+});
+
+const ManageLinkResponseSchema = z.object({ token: z.string() });
+
+const DeliverySchema = z.object({ mode: z.literal("ledger"), dev_code: z.string().optional() });
+const PhoneChangeRequestSchema = z.object({ new_phone: PhoneSchema });
+const PhoneChangeRequestResponseSchema = z.object({
+  old_challenge_id: z.string().uuid(),
+  new_challenge_id: z.string().uuid(),
+  expires_at: z.string().datetime(),
+  old_delivery: DeliverySchema,
+  new_delivery: DeliverySchema,
+});
+const PhoneChangeConfirmSchema = z.object({
+  old_challenge_id: z.string().uuid(),
+  old_code: OtpCodeSchema,
+  new_challenge_id: z.string().uuid(),
+  new_code: OtpCodeSchema,
 });
 
 const DetailsPatchSchema = z.object({
@@ -174,6 +219,42 @@ const erasureRoute = createRoute({
   responses: { 200: json(z.object({ scope: z.string(), erased_clinics: z.number() }), "Erasure completed (anonymize-in-place)") },
 });
 
+const manageLinkRoute = createRoute({
+  method: "post",
+  path: "/patient/appointments/{appointment_id}/manage-link",
+  operationId: "patientMintManageLink",
+  tags: ["patient"],
+  request: { params: z.object({ appointment_id: z.string().uuid() }) },
+  responses: { 201: json(ManageLinkResponseSchema, "Authenticated manage link minted for an owned appointment") },
+});
+
+const leaveWaitlistRoute = createRoute({
+  method: "post",
+  path: "/patient/waitlists/{waitlist_id}/leave",
+  operationId: "patientLeaveWaitlist",
+  tags: ["patient"],
+  request: { params: z.object({ waitlist_id: z.string().uuid() }) },
+  responses: { 200: json(z.object({ ok: z.boolean() }), "Left the waiting list") },
+});
+
+const phoneChangeRequestRoute = createRoute({
+  method: "post",
+  path: "/patient/phone-change/request",
+  operationId: "patientRequestPhoneChange",
+  tags: ["patient"],
+  request: { body: { content: { "application/json": { schema: PhoneChangeRequestSchema } } } },
+  responses: { 201: json(PhoneChangeRequestResponseSchema, "OTPs sent to the old and new numbers") },
+});
+
+const phoneChangeConfirmRoute = createRoute({
+  method: "post",
+  path: "/patient/phone-change/confirm",
+  operationId: "patientConfirmPhoneChange",
+  tags: ["patient"],
+  request: { body: { content: { "application/json": { schema: PhoneChangeConfirmSchema } } } },
+  responses: { 200: json(z.object({ ok: z.boolean(), new_phone: z.string() }), "Phone number changed") },
+});
+
 export function createPatientRoute(options: PatientRouteOptions) {
   const route = new OpenAPIHono();
   const { db, env } = options;
@@ -245,6 +326,48 @@ export function createPatientRoute(options: PatientRouteOptions) {
 
     const erased = await eraseFromAllClinics(db, account.user.id);
     return context.json({ scope: "all", erased_clinics: erased });
+  });
+
+  route.openapi(manageLinkRoute, async (context) => {
+    const account = await authenticatedAccount(db, env, context.req.header("Authorization"), "patient");
+    const { appointment_id } = context.req.valid("param");
+    const token = await mintManageToken(db, env, account.user.id, appointment_id);
+    return context.json({ token }, 201);
+  });
+
+  route.openapi(leaveWaitlistRoute, async (context) => {
+    const account = await authenticatedAccount(db, env, context.req.header("Authorization"), "patient");
+    const { waitlist_id } = context.req.valid("param");
+    await leaveWaitlist(db, account.user.id, waitlist_id);
+    return context.json({ ok: true });
+  });
+
+  route.openapi(phoneChangeRequestRoute, async (context) => {
+    const account = await authenticatedAccount(db, env, context.req.header("Authorization"), "patient");
+    const { new_phone } = context.req.valid("json");
+    const result = await requestPhoneChange(db, env, account.user.id, new_phone);
+    return context.json(
+      {
+        old_challenge_id: result.oldChallengeId,
+        new_challenge_id: result.newChallengeId,
+        expires_at: result.expiresAt.toISOString(),
+        old_delivery: { mode: result.oldDelivery.mode, ...(result.oldDelivery.devCode ? { dev_code: result.oldDelivery.devCode } : {}) },
+        new_delivery: { mode: result.newDelivery.mode, ...(result.newDelivery.devCode ? { dev_code: result.newDelivery.devCode } : {}) },
+      },
+      201,
+    );
+  });
+
+  route.openapi(phoneChangeConfirmRoute, async (context) => {
+    const account = await authenticatedAccount(db, env, context.req.header("Authorization"), "patient");
+    const body = context.req.valid("json");
+    const result = await confirmPhoneChange(db, env, account.user.id, {
+      oldChallengeId: body.old_challenge_id,
+      oldCode: body.old_code,
+      newChallengeId: body.new_challenge_id,
+      newCode: body.new_code,
+    });
+    return context.json({ ok: true, new_phone: result.newPhone });
   });
 
   return route;

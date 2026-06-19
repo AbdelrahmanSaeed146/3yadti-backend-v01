@@ -404,9 +404,13 @@ the new `tests/flow4-self-service.test.ts` adds 10 DB-gated tests), `typecheck` 
   `POST /patient/erasure-requests` (patient-JWT-authed).
 - Manage link (opaque token = capability): `GET /manage/{token}`, `POST /manage/{token}/cancel`,
   `GET /manage/{token}/reschedule-options`, `POST /manage/{token}/reschedule`,
-  `POST /manage/{token}/reviews`, `PATCH /manage/{token}/reviews/{review_id}`.
+  `GET /manage/{token}/review`, `POST /manage/{token}/reviews`, `PATCH /manage/{token}/reviews/{review_id}`.
   (Doc spells these `:cancel`/`:reschedule`; Hono can't mix a `{param}` with a `:action` suffix in one
   segment, so sub-paths are used — same contract.)
+- Patient profile follow-ups (blocker close): `POST /patient/appointments/{appointment_id}/manage-link`
+  (mint an authenticated manage link by appointment id — raw tokens are never returned),
+  `POST /patient/waitlists/{waitlist_id}/leave`, `POST /patient/phone-change/request`,
+  `POST /patient/phone-change/confirm` (double-OTP, PRF-04 / M-PHONE).
 - Waitlist offer/claim: `GET /waitlist-offers/{token}`, `POST /waitlist-offers/{token}/claim`,
   `POST /waitlist-offers/{token}/decline`.
 - Arrival: `GET /arrival/{clinic_slug}`, `POST /arrival/{clinic_slug}/check-in`.
@@ -428,6 +432,11 @@ registered (`src/jobs/workers.ts`, now takes `env`); new `renderBody` template k
   `review_edits` table.
 - `0014_arrival_tokens.sql` — `arrival_tokens` table.
 - `0015_waitlist_hold_type.sql` — adds `waitlist_offer` to `ck_appointment_holds_type`.
+- `0016_review_split_text.sql` — `reviews.doctor_body` + `clinic_body` (separate doctor/place comments
+  for a faithful review-edit round-trip; `body` stays the combined public text).
+- `0017_patient_profile_enrich.sql` — drops+recreates `fn_patient_appointments` with tenant_id,
+  doctor_slug, ticket_number + review status; adds `fn_patient_waitlists`. (`"position"` is quoted — it's
+  a reserved word in a RETURNS TABLE column; the DB-gated test caught the unquoted form.)
 
 ### Key design
 - **Token → tenant** for opaque manage/waitlist links uses `SECURITY DEFINER` functions owned by the
@@ -454,8 +463,11 @@ offer/claim loop is live (the funnel waitlist-JOIN UI change stays deferred by d
 ### Env vars / test commands
 No new env vars. Migrations + DB-gated tests run with `DATABASE_URL` (owner role; the app appends
 `-c role=app_runtime`), `JWT_SECRET`, `OTP_DEV_CODE`. Commands: `npm run typecheck`, `npm run build`,
-`npm run db:migrate` (applies 0010–0015), `npm test` (full suite 50/50; pass `--testTimeout=60000
---hookTimeout=180000` against remote Neon).
+`npm run db:migrate` (applies 0010–0017), `npm test` (full suite **54/54**; pass `--testTimeout=60000
+--hookTimeout=180000` against remote Neon). Verified 54/54 on isolated branch `flow4-blockers-verify`
+(since deleted). Note: if `drizzle-kit migrate` stalls locally on a cold Neon compute, the migration SQL
+is plain and idempotent (CREATE OR REPLACE / IF NOT EXISTS) and can be applied with the pg simple-query
+protocol; deploy applies it the normal way.
 
 ### Frontend wiring (consumer, local-only)
 Wired to the real API behind `NEXT_PUBLIC_BOOKING_DATA_MODE` (real default, mock fallback), via
@@ -464,10 +476,15 @@ Wired to the real API behind `NEXT_PUBLIC_BOOKING_DATA_MODE` (real default, mock
 - **Manage** (`/m/[token]`): real view + cancel + reschedule (`/m/[token]/reschedule`, real slots).
 - **Waitlist** (`/w/[token]`): real offer view + claim + decline.
 - **Arrival** (`/a/[clinic]`): real fetch + QR check-in (door token via `?t=`, phone from session).
-- **Review** (`/m/[token]/review`): real CREATE (visit header from the manage view).
-- **My details** (`/patient/me`): real load + save of name/DOB/gender (`GET`/`PATCH /patient/profile`).
-  Gender maps free-text ⇄ the localized Select label; `Select` gained an optional controlled
-  `value`/`onChange` (no visual change). _Change-phone stays mock — see deferrals._
+- **Review** (`/m/[token]/review`): real CREATE + **EDIT** (prefill via `GET …/review`, PATCH round-trip;
+  separate doctor/place comments). Visit header from the manage view.
+- **Profile HOME** (`/patient`, PRF-02): real visit-centric list — upcoming + past visits, price snapshot,
+  review status, dependents, waitlist positions, 3-tap "book again" (doctor_slug). Manage/Review buttons
+  mint an authenticated link by appointment id then navigate to the unchanged `/m/{token}`; "leave
+  waitlist" persists. Instructions show the empty state (Flow 5).
+- **My details** (`/patient/me`): real load + save of name/DOB/gender; **change-phone** now real
+  (double-OTP request→confirm). Gender maps free-text ⇄ the localized Select label; `Select` gained an
+  optional controlled `value`/`onChange` (no visual change).
 - **Privacy** (`/patient/privacy`): real per-clinic load (`GET /patient/profile.clinics`), reminders +
   offers toggles (`PATCH /patient/privacy`, optimistic w/ revert), and erase per-clinic / everywhere via
   the EraseModal's existing OTP stage (request a patient OTP → `POST /patient/erasure-requests`). The
@@ -477,20 +494,26 @@ Wired to the real API behind `NEXT_PUBLIC_BOOKING_DATA_MODE` (real default, mock
 Frontend `tsc --noEmit`, `next build`, and `eslint` clean (one pre-existing unrelated warning in
 `booking-funnel.tsx`).
 
-### Still on mock fallback (documented blockers — need a product/UI or backend change, NOT just wiring)
-- **Profile HOME** (PRF-02 rich visit list) — BLOCKED on data shape. The approved UI is visit-centric and
-  needs, per visit: the opaque manage token (the profile returns `manage_token: null` by design — raw
-  tokens aren't recoverable from their hash, and there is no patient-JWT "manage by appointment_id"
-  endpoint), the per-visit review, doctor instructions (Flow 5 consultation notes), the doctor slug for
-  3-tap "book again", plus the patient's waitlist positions. None are in `/patient/profile` today.
-  Wiring without these would mean removing approved sections (Manage/Review/instructions/book-again/
-  waitlists) = a UI redesign. Defer until the profile response is enriched + an authed manage-by-id path
-  exists.
-- **Review EDIT** (`/m/[token]/review/edit`) — BLOCKED: no GET-review-by-token endpoint, so the form
-  cannot prefill the existing stars/text/`review_id`/`edit_until`. `PATCH …/reviews/{id}` exists; add a
-  GET to wire edit.
-- **Change-phone** (inside `/patient/me`) — BLOCKED: no phone-change endpoint in the backend (flagged
-  open in the Flow 4 plan). The double-OTP UI stays mock until that endpoint is built.
+### Blockers closed (all three previously-deferred items are now wired — no UI/wireframe change)
+- **Profile HOME** (PRF-02 rich visit list) — CLOSED. `GET /patient/profile` now returns, per visit:
+  doctor_slug (3-tap book-again), ticket_number, and review status (rating + separate doctor/clinic
+  comments + `editable`), plus the patient's `waitlists` (with positions). Raw manage tokens are still
+  never returned; the home mints an authenticated manage link by appointment id
+  (`POST /patient/appointments/{id}/manage-link`) on click, then navigates to the unchanged `/m/{token}`
+  surface. "Leave" persists via `POST /patient/waitlists/{id}/leave`. Doctor **instructions** stay
+  `null` — they're written in the Flow 5 consultation; the card shows its existing empty state (not faked).
+- **Review EDIT** (`/m/[token]/review/edit`) — CLOSED. New `GET /manage/{token}/review` prefills the
+  existing rating + the separate doctor/clinic comments + `editable`; PATCH round-trips. Migration 0016
+  added the split-comment columns so the two-textarea UI is faithful.
+- **Change-phone** (`/patient/me`, M-PHONE) — CLOSED. `POST /patient/phone-change/request` fires OTPs to
+  BOTH the old and new numbers (PRF-04 double OTP); `…/confirm` verifies both and swaps `user_phones` +
+  `patient_phones`. If the new number already belongs to another account/patient → 409 "contact support"
+  (merging humans is a support job). No migration (reuses the OTP machinery).
+
+### Remaining deferrals (genuinely blocked — NOT wireable now)
+- Doctor **"instructions for patient"** on profile/visit cards depend on the **Flow 5** consultation
+  (no field exists yet); returned as `null`, the UI shows its empty state.
+- Arrival `now_serving` + `payment_methods` (Flow 5 queue / per-clinic payment config) — unchanged.
 
 ### Not yet (gated)
 Commit/push; production-branch migrate (0010–0015) + `railway up` + deployed verification (deploy allowed
