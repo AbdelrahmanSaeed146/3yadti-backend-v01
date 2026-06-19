@@ -34,11 +34,15 @@ export function createDbReadinessCheck(pool: Pool): ReadinessCheck {
         [readinessTenantId],
       );
 
+      // Query pg_namespace (not information_schema.schemata): the readiness pool
+      // connects as the runtime role (app_runtime), which lacks USAGE on the pgboss
+      // schema, so information_schema would hide it and falsely report not_initialized
+      // even when pg-boss is running. pg_namespace is visible to every role.
       const jobsResult = await client.query<{ exists: boolean }>(`
         select exists (
           select 1
-          from information_schema.schemata
-          where schema_name = 'pgboss'
+          from pg_namespace
+          where nspname = 'pgboss'
         ) as exists
       `);
 
