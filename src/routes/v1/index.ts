@@ -2,11 +2,15 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
+import { createArrivalRoute } from "./arrival.js";
 import { createAuthRoute } from "./auth.js";
 import { createBookingRoute } from "./booking.js";
+import { createManageRoute } from "./manage.js";
 import { createOperatorRoute } from "./operator.js";
 import { createOperatorOnboardingRoute } from "./operator-onboarding.js";
+import { createPatientRoute } from "./patient.js";
 import { createPublicDiscoveryRoute } from "./public-discovery.js";
+import { createWaitlistRoute } from "./waitlist.js";
 
 type V1RouteOptions = {
   db?: Db;
@@ -43,6 +47,10 @@ export function createV1Route(options: V1RouteOptions = {}) {
     v1Route.route("/", createOperatorOnboardingRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createPublicDiscoveryRoute({ db: options.db }));
     v1Route.route("/", createBookingRoute({ db: options.db, env: options.env }));
+    v1Route.route("/", createPatientRoute({ db: options.db, env: options.env }));
+    v1Route.route("/", createManageRoute({ db: options.db, env: options.env }));
+    v1Route.route("/", createWaitlistRoute({ db: options.db, env: options.env }));
+    v1Route.route("/", createArrivalRoute({ db: options.db, env: options.env }));
   }
 
   return v1Route;

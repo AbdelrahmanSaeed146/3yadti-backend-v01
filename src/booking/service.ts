@@ -629,7 +629,7 @@ async function assertBranchInTenant(tx: DbTransaction, branchId: string) {
   }
 }
 
-async function loadActiveServiceDuration(tx: DbTransaction, serviceId: string): Promise<number> {
+export async function loadActiveServiceDuration(tx: DbTransaction, serviceId: string): Promise<number> {
   const rows = await tx
     .select({ durationMinutes: services.durationMinutes })
     .from(services)
@@ -642,7 +642,7 @@ async function loadActiveServiceDuration(tx: DbTransaction, serviceId: string): 
   return service.durationMinutes;
 }
 
-async function appointmentRangeConflict(tx: DbTransaction, doctorId: string, branchId: string, startsAt: Date, endsAt: Date) {
+export async function appointmentRangeConflict(tx: DbTransaction, doctorId: string, branchId: string, startsAt: Date, endsAt: Date) {
   const result = await tx.execute(sql`
     SELECT 1 FROM appointments a
     WHERE a.doctor_id = ${doctorId}::uuid AND a.branch_id = ${branchId}::uuid
@@ -659,7 +659,7 @@ async function appointmentRangeConflict(tx: DbTransaction, doctorId: string, bra
  * grid is anchored at the rule's start_time and steps by the service duration —
  * availability_rules.slot_duration_minutes plays no part once a service is chosen.
  */
-async function slotIsBookable(
+export async function slotIsBookable(
   tx: DbTransaction,
   input: { doctorId: string; branchId: string; startsAt: Date; serviceDurationMinutes: number; timezone: string },
 ): Promise<boolean> {
@@ -698,7 +698,7 @@ async function activeBookingCountForDay(tx: DbTransaction, guardianUserId: strin
   return row ? Number(row.n) : 0;
 }
 
-async function nextTicketNumber(tx: DbTransaction, branchId: string, startsAt: Date, timezone: string) {
+export async function nextTicketNumber(tx: DbTransaction, branchId: string, startsAt: Date, timezone: string) {
   const result = await tx.execute(sql`
     SELECT COALESCE(MAX(a.ticket_number), 0) + 1 AS n
     FROM appointments a
@@ -710,7 +710,7 @@ async function nextTicketNumber(tx: DbTransaction, branchId: string, startsAt: D
   return row ? Number(row.n) : 1;
 }
 
-async function resolvePriceEgp(tx: DbTransaction, doctorId: string, serviceId: string) {
+export async function resolvePriceEgp(tx: DbTransaction, doctorId: string, serviceId: string) {
   const overrideRows = await tx
     .select({ price: doctorServices.priceOverrideEgp })
     .from(doctorServices)
@@ -854,7 +854,7 @@ function isUniqueViolation(error: unknown) {
 
 // A slot race surfaces as either a unique violation (legacy/identical key) or,
 // now, an exclusion-constraint violation from the tstzrange overlap guard.
-function isSlotConflict(error: unknown) {
+export function isSlotConflict(error: unknown) {
   const code = pgErrorCode(error);
   return code === PG_UNIQUE_VIOLATION || code === PG_EXCLUSION_VIOLATION;
 }

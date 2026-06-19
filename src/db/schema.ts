@@ -369,11 +369,15 @@ export const reviews = pgTable(
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
     doctorId: uuid("doctor_id").references(() => doctors.id, { onDelete: "set null" }),
+    // Flow 4: a review is anchored to a SEEN booking (one review per booking).
+    appointmentId: uuid("appointment_id").references(() => appointments.id, { onDelete: "set null" }),
     patientDisplayName: text("patient_display_name").notNull().default("Verified patient"),
     clinicRating: integer("clinic_rating"),
     doctorRating: integer("doctor_rating"),
     body: text("body"),
     status: text("status").notNull().default("published"),
+    // Patient may edit within this window (7 days); null = legacy/clinic-authored.
+    editUntil: timestamp("edit_until", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -381,6 +385,28 @@ export const reviews = pgTable(
     tenantCreatedIdx: index("idx_reviews_tenant_created_at").on(table.tenantId, table.createdAt),
     doctorCreatedIdx: index("idx_reviews_doctor_created_at").on(table.doctorId, table.createdAt),
     statusIdx: index("idx_reviews_status").on(table.status),
+    // One review per booking (partial: only rows tied to an appointment).
+    appointmentUnique: uniqueIndex("uq_reviews_appointment").on(table.appointmentId).where(sql`appointment_id IS NOT NULL`),
+  }),
+);
+
+// --- Flow 4 review edits (tenant RLS) ---
+
+export const reviewEdits = pgTable(
+  "review_edits",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    reviewId: uuid("review_id")
+      .notNull()
+      .references(() => reviews.id, { onDelete: "cascade" }),
+    previous: jsonb("previous").notNull().default({}),
+    editedAt: timestamp("edited_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    reviewIdx: index("idx_review_edits_review_id").on(table.reviewId),
   }),
 );
 
@@ -922,6 +948,50 @@ export const whatsappLedger = pgTable(
   },
   (table) => ({
     notificationIdx: index("idx_whatsapp_ledger_notification_message_id").on(table.notificationMessageId),
+  }),
+);
+
+// --- Flow 4 arrival / check-in (tenant RLS) ---
+
+export const arrivalTokens = pgTable(
+  "arrival_tokens",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "cascade" }),
+    // The physical-presence capability encoded in the clinic-door QR. Check-in
+    // requires this token (or a reception action) — never the manage link.
+    tokenHash: text("token_hash").notNull(),
+    label: text("label"),
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (table) => ({
+    tenantIdx: index("idx_arrival_tokens_tenant_id").on(table.tenantId),
+    tokenHashUnique: uniqueIndex("uq_arrival_tokens_token_hash").on(table.tokenHash),
+  }),
+);
+
+// --- Flow 4 patient erasure audit (GLOBAL, patient-scoped, no tenant RLS) ---
+
+export const patientErasureRequests = pgTable(
+  "patient_erasure_requests",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+    // null tenant = "all clinics" scope.
+    tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: "set null" }),
+    scope: text("scope").notNull(),
+    status: text("status").notNull().default("completed"),
+    clinicsErased: integer("clinics_erased").notNull().default(0),
+    requestedAt: timestamp("requested_at", { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (table) => ({
+    userIdx: index("idx_patient_erasure_requests_user_id").on(table.userId),
   }),
 );
 

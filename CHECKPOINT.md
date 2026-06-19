@@ -390,3 +390,108 @@ against the live backend.
 ### Next step (unchanged)
 
 Flow 3 — Patient Booking Funnel (see §9). Start from the current committed/pushed state.
+
+## 13. Flow 4 — Manage / Profile / Waitlist / Reviews / Arrival (backend implemented + DB-verified 2026-06-19)
+
+Backend for all 6 Flow 4 slices is implemented and verified on an isolated Neon branch
+(`flow4-verify` = `br-steep-paper-asp8d90s`, cloned from `production`). **Full suite 50/50** (10 files;
+the new `tests/flow4-self-service.test.ts` adds 10 DB-gated tests), `typecheck` + `build` clean.
+
+### Implemented endpoints (all `/v1`)
+- Patient auth: `POST /patient/auth/otp/request`, `POST /patient/auth/otp/verify` (reuse Flow 1
+  `auth/service.ts` with `surface:"patient"` → 30-day patient JWT).
+- Patient profile: `GET /patient/profile`, `PATCH /patient/profile`, `PATCH /patient/privacy`,
+  `POST /patient/erasure-requests` (patient-JWT-authed).
+- Manage link (opaque token = capability): `GET /manage/{token}`, `POST /manage/{token}/cancel`,
+  `GET /manage/{token}/reschedule-options`, `POST /manage/{token}/reschedule`,
+  `POST /manage/{token}/reviews`, `PATCH /manage/{token}/reviews/{review_id}`.
+  (Doc spells these `:cancel`/`:reschedule`; Hono can't mix a `{param}` with a `:action` suffix in one
+  segment, so sub-paths are used — same contract.)
+- Waitlist offer/claim: `GET /waitlist-offers/{token}`, `POST /waitlist-offers/{token}/claim`,
+  `POST /waitlist-offers/{token}/decline`.
+- Arrival: `GET /arrival/{clinic_slug}`, `POST /arrival/{clinic_slug}/check-in`.
+
+### New modules
+`src/routes/v1/{patient,manage,waitlist,arrival}.ts`, `src/patient/service.ts`, `src/manage/service.ts`,
+`src/reviews/service.ts`, `src/waitlist/offer.ts`, `src/arrival/service.ts`, `src/appointments/state.ts`
+(shared `transitionAppointment`). Exported reusable helpers from `src/booking/service.ts`
+(`loadActiveServiceDuration`, `slotIsBookable`, `appointmentRangeConflict`, `nextTicketNumber`,
+`resolvePriceEgp`, `isSlotConflict`). Jobs: `waitlist.offer-next` + `waitlist.expire-offer` workers
+registered (`src/jobs/workers.ts`, now takes `env`); new `renderBody` template keys.
+
+### Migrations (incremental, one per slice)
+- `0010_manage_token_resolver.sql` — `fn_resolve_manage_token` (SECURITY DEFINER).
+- `0011_patient_profile_erasure.sql` — `fn_patient_clinics` + `fn_patient_appointments` (SECURITY
+  DEFINER cross-tenant readers) + `patient_erasure_requests` (global audit).
+- `0012_waitlist_offer_resolver.sql` — `fn_resolve_waitlist_offer_token`.
+- `0013_reviews_edits.sql` — `reviews.appointment_id` + `edit_until` + one-per-booking unique index +
+  `review_edits` table.
+- `0014_arrival_tokens.sql` — `arrival_tokens` table.
+- `0015_waitlist_hold_type.sql` — adds `waitlist_offer` to `ck_appointment_holds_type`.
+
+### Key design
+- **Token → tenant** for opaque manage/waitlist links uses `SECURITY DEFINER` functions owned by the
+  migration role (`neondb_owner`, BYPASSRLS): they resolve the minimal `{tenant_id, …}` for a token
+  hash, then the app enters `runWithTenant` normally. `db:migrate` runs as the owner; the app runs as
+  `app_runtime` (RLS applies) — so the bypass is exactly scoped to the lookup.
+- **Cross-clinic profile** reads via the same SECURITY DEFINER pattern, scoped by the patient-id array
+  derived from the authed user's own `patients` (global tables). No clinic sees another.
+- **State machine** canonical values (ck_appointments_state): check-in writes **`CheckedIn`** (not
+  "Arrived"); reschedule target uses source `patient_online`; terminal states free the cross-clinic slot.
+
+### Flow-5 coupling (documented, NOT faked)
+- **Reviews** require `state = 'Seen'`. Flow 5 (operator queue) sets `Seen`; until then no appointment
+  reaches it and the guard returns 409 (correct). Tests force `Seen` via `adminExec` (test-only) exactly
+  as Flow 5 will.
+- **Arrival** writes `CheckedIn`, the state the Flow 5 queue consumes. `now_serving` is `null` until
+  Flow 5 (no fake number). Arrival `payment_methods` returns `[]` (per-clinic payment-method config is a
+  separate concern, not yet stored).
+
+### Retires Flow 3 deferrals
+Patient JWT now exists (skip-OTP can be wired on the funnel); manage self-service is live; waitlist
+offer/claim loop is live (the funnel waitlist-JOIN UI change stays deferred by decision).
+
+### Env vars / test commands
+No new env vars. Migrations + DB-gated tests run with `DATABASE_URL` (owner role; the app appends
+`-c role=app_runtime`), `JWT_SECRET`, `OTP_DEV_CODE`. Commands: `npm run typecheck`, `npm run build`,
+`npm run db:migrate` (applies 0010–0015), `npm test` (full suite 50/50; pass `--testTimeout=60000
+--hookTimeout=180000` against remote Neon).
+
+### Frontend wiring (consumer, local-only)
+Wired to the real API behind `NEXT_PUBLIC_BOOKING_DATA_MODE` (real default, mock fallback), via
+`lib/patient/flow4-api.ts` + the upgraded `lib/patient/session.tsx` (real patient JWT):
+- **Login** (`/patient`): phone → OTP → real patient JWT stored in the session.
+- **Manage** (`/m/[token]`): real view + cancel + reschedule (`/m/[token]/reschedule`, real slots).
+- **Waitlist** (`/w/[token]`): real offer view + claim + decline.
+- **Arrival** (`/a/[clinic]`): real fetch + QR check-in (door token via `?t=`, phone from session).
+- **Review** (`/m/[token]/review`): real CREATE (visit header from the manage view).
+- **My details** (`/patient/me`): real load + save of name/DOB/gender (`GET`/`PATCH /patient/profile`).
+  Gender maps free-text ⇄ the localized Select label; `Select` gained an optional controlled
+  `value`/`onChange` (no visual change). _Change-phone stays mock — see deferrals._
+- **Privacy** (`/patient/privacy`): real per-clinic load (`GET /patient/profile.clinics`), reminders +
+  offers toggles (`PATCH /patient/privacy`, optimistic w/ revert), and erase per-clinic / everywhere via
+  the EraseModal's existing OTP stage (request a patient OTP → `POST /patient/erasure-requests`). The
+  future-booking block is derived from the real `upcoming` visits by `clinic_slug`; the backend stays the
+  authoritative block (409 `future_booking`). `EraseModal` gained optional async
+  `onRequestCode`/`onConfirm` props (no visual change — same explain→otp→done stages).
+Frontend `tsc --noEmit`, `next build`, and `eslint` clean (one pre-existing unrelated warning in
+`booking-funnel.tsx`).
+
+### Still on mock fallback (documented blockers — need a product/UI or backend change, NOT just wiring)
+- **Profile HOME** (PRF-02 rich visit list) — BLOCKED on data shape. The approved UI is visit-centric and
+  needs, per visit: the opaque manage token (the profile returns `manage_token: null` by design — raw
+  tokens aren't recoverable from their hash, and there is no patient-JWT "manage by appointment_id"
+  endpoint), the per-visit review, doctor instructions (Flow 5 consultation notes), the doctor slug for
+  3-tap "book again", plus the patient's waitlist positions. None are in `/patient/profile` today.
+  Wiring without these would mean removing approved sections (Manage/Review/instructions/book-again/
+  waitlists) = a UI redesign. Defer until the profile response is enriched + an authed manage-by-id path
+  exists.
+- **Review EDIT** (`/m/[token]/review/edit`) — BLOCKED: no GET-review-by-token endpoint, so the form
+  cannot prefill the existing stars/text/`review_id`/`edit_until`. `PATCH …/reviews/{id}` exists; add a
+  GET to wire edit.
+- **Change-phone** (inside `/patient/me`) — BLOCKED: no phone-change endpoint in the backend (flagged
+  open in the Flow 4 plan). The double-OTP UI stays mock until that endpoint is built.
+
+### Not yet (gated)
+Commit/push; production-branch migrate (0010–0015) + `railway up` + deployed verification (deploy allowed
+only after this report). Isolated branch `flow4-verify` (`br-steep-paper-asp8d90s`) used for all dev work.

@@ -71,6 +71,48 @@
       "when": 1781946000000,
       "tag": "0009_booking_funnel",
       "breakpoints": false
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1782032400000,
+      "tag": "0010_manage_token_resolver",
+      "breakpoints": false
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1782033300000,
+      "tag": "0011_patient_profile_erasure",
+      "breakpoints": false
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1782034200000,
+      "tag": "0012_waitlist_offer_resolver",
+      "breakpoints": false
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1782035100000,
+      "tag": "0013_reviews_edits",
+      "breakpoints": false
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1782036000000,
+      "tag": "0014_arrival_tokens",
+      "breakpoints": false
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1782036900000,
+      "tag": "0015_waitlist_hold_type",
+      "breakpoints": false
     }
   ]
 }

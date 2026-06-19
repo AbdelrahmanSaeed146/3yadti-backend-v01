@@ -1,9 +1,11 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type PgBoss from "pg-boss";
 
+import type { Env } from "../config/env.js";
 import type { Db } from "../db/client.js";
 import { appointmentHolds, notificationMessages, whatsappLedger } from "../db/schema.js";
 import { runWithTenant } from "../db/tenant.js";
+import { expireOffer, offerNextForFreedSlot, type FreedSlotPayload } from "../waitlist/offer.js";
 import { queues } from "./queues.js";
 
 /**
@@ -22,9 +24,11 @@ import { queues } from "./queues.js";
  *   waitlist.offer-next / waitlist.expire-offer.
  */
 
-export async function registerBookingWorkers(boss: PgBoss, db: Db) {
+export async function registerBookingWorkers(boss: PgBoss, db: Db, env: Env) {
   await boss.createQueue(queues.holdsReleaseExpired);
   await boss.createQueue(queues.notificationsWhatsapp);
+  await boss.createQueue(queues.waitlistOfferNext);
+  await boss.createQueue(queues.waitlistExpireOffer);
 
   await boss.work<HoldReleasePayload>(queues.holdsReleaseExpired, async (jobs) => {
     for (const job of jobs) {
@@ -37,10 +41,25 @@ export async function registerBookingWorkers(boss: PgBoss, db: Db) {
       await simulateSend(db, job.data.tenantId, job.data.messageId);
     }
   });
+
+  // Flow 4: a freed slot (cancel/reschedule) rolls forward to the next FIFO
+  // waiter; an unclaimed offer expires after 30 minutes and re-offers.
+  await boss.work<FreedSlotPayload>(queues.waitlistOfferNext, async (jobs) => {
+    for (const job of jobs) {
+      await offerNextForFreedSlot(db, env, job.data);
+    }
+  });
+
+  await boss.work<ExpireOfferPayload>(queues.waitlistExpireOffer, async (jobs) => {
+    for (const job of jobs) {
+      await expireOffer(db, env, job.data.tenantId, job.data.offerId);
+    }
+  });
 }
 
 type HoldReleasePayload = { tenantId: string; holdId: string };
 type NotificationPayload = { tenantId: string; messageId: string };
+type ExpireOfferPayload = { tenantId: string; offerId: string };
 
 async function releaseExpiredHold(db: Db, tenantId: string, holdId: string) {
   await runWithTenant(db, tenantId, async (tx) => {
@@ -92,6 +111,14 @@ function renderBody(templateKey: string) {
       return "Your 3yadti verification code is on its way.";
     case "booking_confirmation":
       return "Your appointment is confirmed. Tap your manage link for details.";
+    case "appointment_cancelled":
+      return "Your appointment was cancelled. You can book again any time.";
+    case "appointment_rescheduled":
+      return "Your appointment was moved. Tap your manage link for the new time.";
+    case "review_thanks":
+      return "Thanks for reviewing your visit.";
+    case "waitlist_offer":
+      return "A slot just opened up. Tap to claim it before it expires.";
     default:
       return `[${templateKey}]`;
   }
