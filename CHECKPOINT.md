@@ -535,6 +535,13 @@ Frontend `tsc --noEmit`, `next build`, and `eslint` clean (one pre-existing unre
   deleted (tenant cascade + patients/users/otp by phone). Independent recheck: **0 leftover** smoke
   clinics / patient_phones / user_phones.
 
-### Not yet (gated)
-TestSprite frontend E2E (local frontend → this deployed backend) after a Claude Code restart. Vercel still
-untouched (frontend stays local).
+### TestSprite Flow 4 E2E — DONE 2026-06-19 (local consumer frontend → deployed backend)
+30-case plan; 28 run (the 2 change-phone tests held out — they mutate the suite login). **22/28 passed; 5
+failures were artifacts (placeholder tokens, shared-data races, an over-broad code summary, arrival tests
+that didn't log in), 1 a genuine UI defect — now FIXED.** Defect: `/patient/me` + `/patient/privacy`
+showed MOCK data when logged out instead of gating to login. Fix (frontend_3yadti, committed `2601a87`): added a
+`ready` hydration flag to `lib/patient/session.tsx`; both views skeleton-while-hydrating then show a login
+gate when real-mode-with-no-token (never mock). Verified in a headless browser. Change-phone double-OTP
+verified via the deployed API. All prod E2E seed data deleted (0 leftover; `medical` back to 0 appts).
+Report: `frontend_3yadti/testsprite_tests/testsprite-mcp-test-report.md`. Vercel still untouched (frontend
+stays local).
