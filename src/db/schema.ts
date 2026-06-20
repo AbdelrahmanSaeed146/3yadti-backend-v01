@@ -804,6 +804,10 @@ export const appointments = pgTable(
     // Active-slot exclusivity is a per-doctor time-RANGE GiST EXCLUDE constraint
     // (ex_appointments_active_range, defined in migration 0009). Drizzle can't
     // express EXCLUDE, so it lives only in the hand-written migration.
+    // The Flow 5 "one InConsultation per doctor" singleton is a partial unique
+    // index (uq_appointments_one_in_consultation, migration 0018) — also
+    // migration-only, so a second call-next for the same doctor raises a unique
+    // violation that the queue service maps to 409.
   }),
 );
 
@@ -997,6 +1001,159 @@ export const patientErasureRequests = pgTable(
   },
   (table) => ({
     userIdx: index("idx_patient_erasure_requests_user_id").on(table.userId),
+  }),
+);
+
+// --- Flow 5 sessions / queue / walk-ins (tenant RLS) ---
+//
+// D2 (locked): the appointment state machine stays canonical (CheckedIn →
+// InConsultation → Seen/NoShow lives on appointments.state). queue_entries is
+// the per-doctor-session PROJECTION that additionally owns the queue-only
+// `called` lane, explicit `position` ordering, and the `not_arrived` flag —
+// concepts with no appointment-state home. The lobby/TV "now serving" public
+// screen is Wave 3 (deferred); the live position is read off this projection.
+
+// One clinic operating day per branch (the container for that day's doctor
+// sessions). Started implicitly when the first doctor presses Start Clinic.
+export const clinicSessions = pgTable(
+  "clinic_sessions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "restrict" }),
+    businessDate: date("business_date").notNull(),
+    status: text("status").notNull().default("open"),
+    openedAt: timestamp("opened_at", { withTimezone: true }).notNull().defaultNow(),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantDateIdx: index("idx_clinic_sessions_tenant_date").on(table.tenantId, table.businessDate),
+    branchDateUnique: uniqueIndex("uq_clinic_sessions_branch_date").on(table.tenantId, table.branchId, table.businessDate),
+  }),
+);
+
+// A doctor's session within the clinic day — the unit you Start / Close /
+// Force-close, and the owner of one queue. `status` is open|closed;
+// `close_reason` records manual | force_close | idle_autoclose | hard_cap.
+export const sessionDoctors = pgTable(
+  "session_doctors",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    sessionId: uuid("session_id")
+      .notNull()
+      .references(() => clinicSessions.id, { onDelete: "cascade" }),
+    doctorId: uuid("doctor_id")
+      .notNull()
+      .references(() => doctors.id, { onDelete: "restrict" }),
+    status: text("status").notNull().default("open"),
+    startedByUserId: uuid("started_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    closedByUserId: uuid("closed_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+    closeReason: text("close_reason"),
+    lastActivityAt: timestamp("last_activity_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    sessionDoctorUnique: uniqueIndex("uq_session_doctors_session_doctor").on(table.sessionId, table.doctorId),
+    tenantDoctorStatusIdx: index("idx_session_doctors_tenant_doctor_status").on(table.tenantId, table.doctorId, table.status),
+  }),
+);
+
+// The per-doctor queue projection. Every entry points at a canonical
+// appointment (a checked-in confirmed booking OR a walk-in). `lane` is the
+// queue-only view (waiting|called|in_consultation|done|no_show|cancelled);
+// the `in_consultation` lane mirrors appointments.state = 'InConsultation',
+// whose one-per-doctor singleton is enforced at the appointment level.
+export const queueEntries = pgTable(
+  "queue_entries",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    sessionDoctorId: uuid("session_doctor_id")
+      .notNull()
+      .references(() => sessionDoctors.id, { onDelete: "cascade" }),
+    appointmentId: uuid("appointment_id")
+      .notNull()
+      .references(() => appointments.id, { onDelete: "cascade" }),
+    lane: text("lane").notNull().default("waiting"),
+    position: integer("position").notNull(),
+    notArrived: boolean("not_arrived").notNull().default(false),
+    checkedInAt: timestamp("checked_in_at", { withTimezone: true }).notNull().defaultNow(),
+    calledAt: timestamp("called_at", { withTimezone: true }),
+    consultationStartedAt: timestamp("consultation_started_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    appointmentUnique: uniqueIndex("uq_queue_entries_appointment").on(table.appointmentId),
+    sessionPositionIdx: index("idx_queue_entries_session_position").on(table.tenantId, table.sessionDoctorId, table.position),
+    sessionLaneIdx: index("idx_queue_entries_session_lane").on(table.sessionDoctorId, table.lane),
+  }),
+);
+
+// Append-only queue event stream — the audit + SSE-replay source for a
+// doctor's queue. `event_type` is intentionally free text (the set grows
+// across S1–S5); known values are documented in migration 0018.
+export const queueEvents = pgTable(
+  "queue_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    sessionDoctorId: uuid("session_doctor_id")
+      .notNull()
+      .references(() => sessionDoctors.id, { onDelete: "cascade" }),
+    queueEntryId: uuid("queue_entry_id").references(() => queueEntries.id, { onDelete: "set null" }),
+    eventType: text("event_type").notNull(),
+    actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+    fromLane: text("from_lane"),
+    toLane: text("to_lane"),
+    metadata: jsonb("metadata").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    sessionCreatedIdx: index("idx_queue_events_session_created").on(table.tenantId, table.sessionDoctorId, table.createdAt),
+    entryIdx: index("idx_queue_events_queue_entry_id").on(table.queueEntryId),
+  }),
+);
+
+// Audit trail for walk-in phone handling. A `skip_otp` row is the durable
+// record that a number was left unverified (no messages fire to it until a
+// later `verified` row); `event_type` is skip_otp | otp_sent | verified.
+export const walkinVerificationEvents = pgTable(
+  "walkin_verification_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    appointmentId: uuid("appointment_id")
+      .notNull()
+      .references(() => appointments.id, { onDelete: "cascade" }),
+    patientId: uuid("patient_id").references(() => patients.id, { onDelete: "set null" }),
+    phoneE164: text("phone_e164"),
+    eventType: text("event_type").notNull(),
+    actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+    metadata: jsonb("metadata").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantAppointmentIdx: index("idx_walkin_verification_events_tenant_appointment").on(table.tenantId, table.appointmentId),
   }),
 );
 
