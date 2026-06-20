@@ -656,3 +656,45 @@ deploy-time config item, not a Flow 5 code gap.
 
 Commits for the over-run pass and this §13 late-pace / ahead-note-deferral / real-mode-defaults pass are
 recorded in the final reports and the umbrella pointer bumps.
+
+## 15. Completed-flows audit (Flow 0–5) + real-mode leak fixes — 2026-06-20
+
+Before starting Flow 6, audited every "complete" flow against the docs + current code (3 scanners,
+findings validated against source by hand). **Backend Flows 0–5: complete + registered + tested** (every
+planned endpoint exists & is mounted; 109 DB-gated tests; `/ready` green). The scanner "red flags" were all
+plan-doc staleness, NOT gaps: colon-action paths are slash sub-paths in Hono; Flow 5 paths include
+`clinic_id`; the queue read is keyed by `doctor_id`; `recovery/verify` is fused into the dual-OTP
+`operator/register`; the SSE route is deliberately non-OpenAPI; `onboarding:complete` is implemented (the
+plan's "deferred" note is stale). No missing backend behavior.
+
+**Frontend real-mode leaks found (Flow 1 + Flow 4) — FIXED this pass (frontend-only, no backend/DB/deploy):**
+- **Consumer `frontend_3yadti`:**
+  - `manage-view.tsx` PSS-03 Cancelled showed mock `MANAGE_CANCELLATION.was` → now renders the **real**
+    appointment details (doctor · service · when).
+  - PSS-04 AfterVisit rendered mock `MANAGE_INSTRUCTIONS` unconditionally (this **contradicted** the old §11
+    "shows empty state, not faked" claim — it WAS faked). Now gated to **mock-only**; real mode shows the
+    honest `noInstructions` empty state (doctor-written instructions remain a Flow 5/7 backend deferral).
+  - Hardcoded `/c/sunshine-clinic` "book again / new slot / book first" links → real mode now points to the
+    appointment's **actual clinic** (`/c/{clinic.slug}`, already in the manage DTO) or discovery `/` when no
+    clinic context (profile empty state). No backend change — the slug was already served.
+  - `details-view.tsx` error path fell back to mock identity (`MY_DETAILS` → "سارة محمد") → now blank
+    editable fields, never a fake saved profile.
+  - `booking-funnel.tsx` logged-in pre-fill (phone/name/dob/gender + saved-dependent dropdown) drew from MOCK
+    profile data whenever `loggedIn` (true in real mode after patient login) → now gated on `skipOtp`
+    (= logged-in AND mock), matching the existing logged-in-skip-OTP deferral. Real mode = blank/typed.
+- **Operator `frontend_3yadti_operator`:**
+  - `topbar.tsx` — the always-present chrome (clinic switcher, active clinic name, user name, role badge)
+    rendered from mock constants unconditionally; on a real clinic slug `active` fell back to `MEMBERSHIPS[0]`
+    (a mock clinic). Now a normalized view-model reads the **real session** (`loadSession().memberships` +
+    `user.display_name` + `role_key`) in real mode; mock world preserved in mock mode. Invites + notifications
+    have no backend yet (Flow 8) → empty in real mode (no seeded fakes), with a "No notifications" empty state.
+  - `clinic-gate.tsx` — the route guard OR'd in mock slugs (`sunshine`/`palm`) for everyone; mock allowance is
+    now gated to `operatorDataMode() === "mock"`, so real mode trusts the real session memberships only.
+  - `clinics/page.tsx` — seeded fake pending invites for every real user; now empty in real mode.
+
+**Approved deferrals re-confirmed (cited, NOT gaps):** funnel waitlist-position mock (`§11`/booking-funnel
+deferral), operator invites/notifications/requests/subscription = later flows (`§1` + Flow 6/8/9), under-run
+ahead note (`§14`). Verification: consumer `tsc`+`lint`+`build` clean (1 pre-existing unrelated warning),
+operator `lint`+`build` clean. No automated browser drive available; changes are targeted conditional/prop
+edits on already-accepted render paths. **Verdict: Flows 0–5 now real-mode-clean with only approved,
+documented deferrals.**
