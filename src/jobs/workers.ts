@@ -5,6 +5,7 @@ import type { Env } from "../config/env.js";
 import type { Db } from "../db/client.js";
 import { appointmentHolds, notificationMessages, whatsappLedger } from "../db/schema.js";
 import { runWithTenant } from "../db/tenant.js";
+import { closeStaleSession } from "../sessions/service.js";
 import { expireOffer, offerNextForFreedSlot, type FreedSlotPayload } from "../waitlist/offer.js";
 import { queues } from "./queues.js";
 
@@ -60,6 +61,23 @@ export async function registerBookingWorkers(boss: PgBoss, db: Db, env: Env) {
 type HoldReleasePayload = { tenantId: string; holdId: string };
 type NotificationPayload = { tenantId: string; messageId: string };
 type ExpireOfferPayload = { tenantId: string; offerId: string };
+
+/**
+ * Flow 5 session worker. A per-session delayed job (enqueued at Start Clinic with
+ * a 12h delay) force-closes a session left running past the hard cap. The handler
+ * re-checks state, so a job that fires after a manual close is a safe no-op.
+ */
+export async function registerSessionWorkers(boss: PgBoss, db: Db, _env: Env) {
+  await boss.createQueue(queues.sessionsAutoClose);
+
+  await boss.work<SessionAutoClosePayload>(queues.sessionsAutoClose, async (jobs) => {
+    for (const job of jobs) {
+      await closeStaleSession(db, job.data.tenantId, job.data.sessionDoctorId);
+    }
+  });
+}
+
+type SessionAutoClosePayload = { tenantId: string; sessionDoctorId: string };
 
 async function releaseExpiredHold(db: Db, tenantId: string, holdId: string) {
   await runWithTenant(db, tenantId, async (tx) => {

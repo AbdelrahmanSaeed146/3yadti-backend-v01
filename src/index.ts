@@ -7,7 +7,7 @@ import { loadEnv } from "./config/env.js";
 import { createDb } from "./db/client.js";
 import { startBoss } from "./jobs/boss.js";
 import { setScheduler } from "./jobs/scheduler.js";
-import { registerBookingWorkers } from "./jobs/workers.js";
+import { registerBookingWorkers, registerSessionWorkers } from "./jobs/workers.js";
 import { createDbReadinessCheck } from "./system/readiness.js";
 
 const env = loadEnv();
@@ -17,6 +17,7 @@ const boss = env.NODE_ENV === "test" ? undefined : await startBoss(env.DATABASE_
 if (boss) {
   setScheduler(boss);
   await registerBookingWorkers(boss, db, env);
+  await registerSessionWorkers(boss, db, env);
 }
 const app = createApp({
   db,
