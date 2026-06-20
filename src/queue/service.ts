@@ -1,11 +1,16 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 
 import { transitionAppointment } from "../appointments/state.js";
-import { requirePermission } from "../auth/permissions.js";
+import { writeAuditLog } from "../audit/service.js";
+import { normalizePhoneToE164 } from "../auth/phone.js";
+import { hasPermission, requirePermission } from "../auth/permissions.js";
+import { isSlotConflict, nextTicketNumber, resolvePriceEgp } from "../booking/service.js";
 import type { Db } from "../db/client.js";
-import { clinicSessions, queueEntries, queueEvents, sessionDoctors } from "../db/schema.js";
+import { appointments, appointmentStateEvents, clinicSessions, queueEntries, queueEvents, services, sessionDoctors, walkinVerificationEvents } from "../db/schema.js";
 import { type DbTransaction, runWithTenant } from "../db/tenant.js";
+import { getRequestContext } from "../http/middleware/request-context.js";
 import { ApiError } from "../http/errors.js";
+import { resolveWalkinPatient } from "../patients/service.js";
 import {
   assertDoctorOwnership,
   currentBusinessDate,
@@ -37,6 +42,18 @@ const PERM_CALL_NEXT = "queue.call_next";
 const PERM_MARK_SEEN = "queue.mark_seen";
 const PERM_NO_SHOW = "appointment.mark_no_show";
 const PERM_MANAGE = "queue.manage";
+const PERM_WALKIN_ADD = "walkin.add";
+const PERM_WALKIN_SKIP_OTP = "walkin.skip_otp";
+
+export type WalkinPlacement = "end" | "gap" | "pick";
+
+export interface WalkinInput {
+  name: string;
+  phone: string;
+  skipOtp: boolean;
+  serviceId: string;
+  placement: WalkinPlacement;
+}
 
 // Appointment states that belong on a doctor's queue for the day.
 const IN_PLAY_STATES = "'Confirmed', 'Reminded', 'CheckedIn', 'InConsultation', 'Seen', 'NoShow'";
@@ -272,6 +289,203 @@ export async function setNotArrived(
     const rows = await queueRows(tx, clinicId, sessionDoctor.id, meta.timezone);
     return sessionView(doctor.displayName, sessionDoctor.doctorId, await primaryBranchId(tx, clinicId), sessionDoctor, businessDate, rows);
   });
+}
+
+// ---------------------------------------------------------------- walk-ins
+
+/**
+ * Flow 5 · S3 — register a walk-in. A walk-in is a patient physically at the
+ * desk with no booking: it creates a loginable account (by phone), a `walk_in`
+ * appointment, and a queue entry, then drops straight onto the live board as
+ * CheckedIn (arrived — not_arrived false).
+ *
+ * Two product laws are encoded here:
+ *  • Skip-OTP leaves the number UNVERIFIED — a `skip_otp` walkin_verification
+ *    event is the durable trail and nothing ever messages it until a later
+ *    `verified` event (§0 noise law). A normal walk-in is verified at the desk.
+ *  • A walk-in owns a QUEUE POSITION, not a time block: the appointment is
+ *    zero-duration ([now, now) is empty), so it never trips the per-doctor
+ *    range-overlap EXCLUDE constraint and never displaces a booked slot. Queue
+ *    placement is full operator control (end / next-gap), but "next gap" sits
+ *    AFTER the in-consultation patient — confirmed bookings are never bumped.
+ */
+export async function addWalkin(
+  db: Db,
+  userId: string,
+  clinicId: string,
+  sessionDoctorId: string,
+  input: WalkinInput,
+): Promise<QueueView> {
+  const { roleKey } = await requirePermission(db, userId, clinicId, PERM_WALKIN_ADD);
+
+  const phoneE164 = normalizePhoneToE164(input.phone);
+  if (!phoneE164) {
+    throw new ApiError(422, "validation_error", "Enter a valid phone number.", [{ field: "phone", reason: "invalid" }]);
+  }
+  const name = input.name.trim();
+  if (!name) {
+    throw new ApiError(422, "validation_error", "Enter the walk-in's name.", [{ field: "name", reason: "required" }]);
+  }
+
+  return runWithTenant(db, clinicId, async (tx) => {
+    const { meta, businessDate, sessionDoctor, doctor } = await loadOpenQueueContext(tx, clinicId, sessionDoctorId, roleKey, userId);
+
+    // Skip-OTP is a power gated on top of walkin.add.
+    if (input.skipOtp && !(await hasPermission(tx, roleKey, PERM_WALKIN_SKIP_OTP))) {
+      throw new ApiError(403, "forbidden", "You do not have permission to skip phone verification.");
+    }
+
+    await loadTenantService(tx, clinicId, input.serviceId);
+    const branchId = await sessionBranchId(tx, sessionDoctor.sessionId);
+
+    await syncQueue(tx, clinicId, sessionDoctor, meta.timezone, businessDate);
+
+    const patient = await resolveWalkinPatient(tx, clinicId, { name, phoneE164, skipVerification: input.skipOtp }, "walkin");
+
+    const now = new Date();
+    const ticketNumber = await nextTicketNumber(tx, branchId, now, meta.timezone);
+    const priceSnapshotEgp = await resolvePriceEgp(tx, sessionDoctor.doctorId, input.serviceId);
+
+    let appointmentId: string;
+    try {
+      const inserted = await tx
+        .insert(appointments)
+        .values({
+          tenantId: clinicId,
+          branchId,
+          doctorId: sessionDoctor.doctorId,
+          serviceId: input.serviceId,
+          patientId: patient.patientId,
+          guardianUserId: patient.guardianUserId,
+          source: "walk_in",
+          state: "CheckedIn",
+          startsAt: now,
+          endsAt: now,
+          ticketNumber,
+          priceSnapshotEgp,
+        })
+        .returning({ id: appointments.id });
+      appointmentId = inserted[0]!.id;
+    } catch (error) {
+      if (isSlotConflict(error)) {
+        throw new ApiError(409, "conflict", "That slot was just taken.", [{ field: "slot", reason: "slot_taken" }]);
+      }
+      throw error;
+    }
+
+    await tx.insert(appointmentStateEvents).values({
+      tenantId: clinicId,
+      appointmentId,
+      fromState: null,
+      toState: "CheckedIn",
+      reason: "walkin_added",
+      actorUserId: userId,
+    });
+
+    await tx.insert(walkinVerificationEvents).values({
+      tenantId: clinicId,
+      appointmentId,
+      patientId: patient.patientId,
+      phoneE164,
+      eventType: input.skipOtp ? "skip_otp" : "verified",
+      actorUserId: userId,
+    });
+
+    const position = await placeWalkin(tx, sessionDoctor.id, input.placement);
+    const entryRows = await tx
+      .insert(queueEntries)
+      .values({
+        tenantId: clinicId,
+        sessionDoctorId: sessionDoctor.id,
+        appointmentId,
+        lane: "waiting",
+        position,
+        notArrived: false,
+        checkedInAt: now,
+      })
+      .returning({ id: queueEntries.id });
+    const entryId = entryRows[0]!.id;
+
+    await writeQueueEvent(tx, clinicId, sessionDoctor.id, entryId, "walkin_added", null, "waiting", userId, {
+      source: "walk_in",
+      skip_otp: input.skipOtp,
+      ticket: ticketNumber,
+      service_id: input.serviceId,
+      placement: input.placement,
+    });
+    await writeAuditLog(tx, {
+      tenantId: clinicId,
+      actorUserId: userId,
+      action: "walkin.add",
+      targetType: "appointment",
+      targetId: appointmentId,
+      requestId: getRequestContext()?.requestId ?? "system",
+      metadata: { skipOtp: input.skipOtp, doctorId: sessionDoctor.doctorId, serviceId: input.serviceId, ticketNumber },
+    });
+
+    await bumpActivity(tx, sessionDoctor.id);
+    const rows = await queueRows(tx, clinicId, sessionDoctor.id, meta.timezone);
+    return sessionView(doctor.displayName, sessionDoctor.doctorId, branchId, sessionDoctor, businessDate, rows);
+  });
+}
+
+/**
+ * Resolve a walk-in's queue position. "end" appends after the current max;
+ * "gap" inserts right after the in-consultation patient (or at the front if the
+ * room is free), shifting later entries up by one. "pick" has no manual-placement
+ * UI in the MVP drawer, so it behaves as "end".
+ */
+async function placeWalkin(tx: DbTransaction, sessionDoctorId: string, placement: WalkinPlacement): Promise<number> {
+  if (placement === "gap") {
+    const consultResult = await tx.execute(sql`
+      SELECT position FROM queue_entries
+      WHERE session_doctor_id = ${sessionDoctorId}::uuid AND lane = 'in_consultation'
+      ORDER BY position ASC LIMIT 1
+    `);
+    const consultPos = (consultResult as unknown as { rows: Array<{ position: number }> }).rows[0]?.position;
+
+    let target: number;
+    if (consultPos != null) {
+      target = consultPos + 1;
+    } else {
+      const frontResult = await tx.execute(
+        sql`SELECT COALESCE(min(position), 1)::int AS p FROM queue_entries WHERE session_doctor_id = ${sessionDoctorId}::uuid`,
+      );
+      target = (frontResult as unknown as { rows: Array<{ p: number }> }).rows[0]?.p ?? 1;
+    }
+
+    await tx.execute(sql`
+      UPDATE queue_entries SET position = position + 1, updated_at = now()
+      WHERE session_doctor_id = ${sessionDoctorId}::uuid AND position >= ${target}
+    `);
+    return target;
+  }
+
+  const maxResult = await tx.execute(
+    sql`SELECT COALESCE(max(position), 0)::int AS m FROM queue_entries WHERE session_doctor_id = ${sessionDoctorId}::uuid`,
+  );
+  return ((maxResult as unknown as { rows: Array<{ m: number }> }).rows[0]?.m ?? 0) + 1;
+}
+
+async function loadTenantService(tx: DbTransaction, tenantId: string, serviceId: string) {
+  const rows = await tx
+    .select({ id: services.id, status: services.status })
+    .from(services)
+    .where(and(eq(services.id, serviceId), eq(services.tenantId, tenantId)))
+    .limit(1);
+  if (!rows[0]) {
+    throw new ApiError(404, "not_found", "Service not found");
+  }
+  return rows[0];
+}
+
+async function sessionBranchId(tx: DbTransaction, clinicSessionId: string): Promise<string> {
+  const rows = await tx.select({ branchId: clinicSessions.branchId }).from(clinicSessions).where(eq(clinicSessions.id, clinicSessionId)).limit(1);
+  const branchId = rows[0]?.branchId;
+  if (!branchId) {
+    throw new ApiError(404, "not_found", "Branch not found");
+  }
+  return branchId;
 }
 
 // ---------------------------------------------------------------- projection

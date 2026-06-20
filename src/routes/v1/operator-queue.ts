@@ -3,7 +3,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { authenticatedAccount } from "../../auth/service.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
-import { callNext, getDoctorQueue, markNoShow, markSeen, reorderQueue, setNotArrived, type QueueView } from "../../queue/service.js";
+import { addWalkin, callNext, getDoctorQueue, markNoShow, markSeen, reorderQueue, setNotArrived, type QueueView } from "../../queue/service.js";
 
 type OperatorQueueRouteOptions = {
   db: Db;
@@ -16,6 +16,13 @@ const EntryParamsSchema = z.object({ clinic_id: z.string().uuid(), entry_id: z.s
 
 const ReorderSchema = z.object({ entry_id: z.string().uuid(), direction: z.enum(["earlier", "later"]) });
 const NotArrivedSchema = z.object({ not_arrived: z.boolean().default(true) });
+const WalkinSchema = z.object({
+  name: z.string().min(1),
+  phone: z.string().min(1),
+  service_id: z.string().uuid(),
+  skip_otp: z.boolean().default(false),
+  placement: z.enum(["end", "gap", "pick"]).default("end"),
+});
 
 const QueueRowSchema = z.object({
   id: z.string().uuid(),
@@ -68,6 +75,14 @@ const reorderRoute = createRoute({
   responses: { 200: { description: "Queue reordered; the refreshed queue", content: { "application/json": { schema: QueueResponseSchema } } } },
 });
 
+const walkinRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/sessions/{session_id}/walk-ins",
+  tags: ["operator-queue"],
+  request: { params: SessionQueueParamsSchema, body: { content: { "application/json": { schema: WalkinSchema } } } },
+  responses: { 200: { description: "Walk-in registered onto the live queue; the refreshed queue", content: { "application/json": { schema: QueueResponseSchema } } } },
+});
+
 const markSeenRoute = createRoute({
   method: "post",
   path: "/operator/clinics/{clinic_id}/queue-entries/{entry_id}/seen",
@@ -114,6 +129,20 @@ export function createOperatorQueueRoute(options: OperatorQueueRouteOptions) {
     const params = context.req.valid("param");
     const payload = context.req.valid("json");
     const queue = await reorderQueue(options.db, account.user.id, params.clinic_id, params.session_id, { entryId: payload.entry_id, direction: payload.direction });
+    return context.json({ queue: queueResponse(queue) });
+  });
+
+  route.openapi(walkinRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const queue = await addWalkin(options.db, account.user.id, params.clinic_id, params.session_id, {
+      name: payload.name,
+      phone: payload.phone,
+      serviceId: payload.service_id,
+      skipOtp: payload.skip_otp,
+      placement: payload.placement,
+    });
     return context.json({ queue: queueResponse(queue) });
   });
 

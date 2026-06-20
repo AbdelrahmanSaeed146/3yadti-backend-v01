@@ -62,6 +62,43 @@ export async function resolveBookingPatient(
   return { patientId, guardianUserId: guardian.id, recipientPhone: draft.phoneE164 };
 }
 
+export type WalkinPatientInput = {
+  name: string;
+  phoneE164: string;
+  /** Skip-OTP: leave the number unverified so nothing ever messages it. */
+  skipVerification: boolean;
+};
+
+/**
+ * Walk-in identity (Flow 5 · S3). Mirrors {@link resolveBookingPatient} but
+ * controls phone verification: a skip-OTP walk-in leaves the number UNVERIFIED
+ * (verified_at null) so the §0 noise law holds — nothing ever messages it until
+ * a later `verified` walkin_verification_event. A normal walk-in is verified at
+ * the desk. The marketing opt-in tick is Wave 1, so walk-ins never grant
+ * marketing consent here.
+ */
+export async function resolveWalkinPatient(
+  tx: DbTransaction,
+  tenantId: string,
+  input: WalkinPatientInput,
+  source: string,
+): Promise<ResolvedBookingPatient> {
+  const guardian = await ensureUserByPhoneInTransaction(tx, input.phoneE164, input.name || input.phoneE164);
+  const patientId = await ensureSelfPatient(tx, guardian.id, { name: input.name, dob: null, gender: null });
+
+  // onConflictDoNothing preserves a phone already verified by a prior real
+  // booking; a brand-new skipped number is stored unverified.
+  await tx
+    .insert(patientPhones)
+    .values({ patientId, phoneE164: input.phoneE164, verifiedAt: input.skipVerification ? null : new Date() })
+    .onConflictDoNothing();
+
+  await upsertClinicProfile(tx, tenantId, patientId, false);
+  await recordConsents(tx, tenantId, patientId, false, source);
+
+  return { patientId, guardianUserId: guardian.id, recipientPhone: input.phoneE164 };
+}
+
 async function ensureSelfPatient(
   tx: DbTransaction,
   userId: string,
