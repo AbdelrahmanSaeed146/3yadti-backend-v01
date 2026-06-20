@@ -342,7 +342,7 @@ export async function closeStaleSession(db: Db, tenantId: string, sessionDoctorI
 
 // ---------------------------------------------------------------- helpers
 
-async function tenantMeta(tx: DbTransaction, tenantId: string) {
+export async function tenantMeta(tx: DbTransaction, tenantId: string) {
   const rows = await tx.select({ timezone: tenants.timezone, packageKey: tenants.packageKey }).from(tenants).where(eq(tenants.id, tenantId)).limit(1);
   const tenant = rows[0];
   if (!tenant) {
@@ -351,12 +351,12 @@ async function tenantMeta(tx: DbTransaction, tenantId: string) {
   return tenant;
 }
 
-async function currentBusinessDate(tx: DbTransaction, timezone: string): Promise<string> {
+export async function currentBusinessDate(tx: DbTransaction, timezone: string): Promise<string> {
   const result = await tx.execute(sql`SELECT (now() AT TIME ZONE ${timezone})::date::text AS business_date`);
   return (result as unknown as { rows: Array<{ business_date: string }> }).rows[0]!.business_date;
 }
 
-async function loadDoctorRow(tx: DbTransaction, doctorId: string, opts: { requireActive: boolean }) {
+export async function loadDoctorRow(tx: DbTransaction, doctorId: string, opts: { requireActive: boolean }) {
   const rows = await tx
     .select({ id: doctors.id, userId: doctors.userId, displayName: doctors.displayName, status: doctors.status })
     .from(doctors)
@@ -369,7 +369,7 @@ async function loadDoctorRow(tx: DbTransaction, doctorId: string, opts: { requir
   return doctor;
 }
 
-function assertDoctorOwnership(roleKey: string, userId: string, doctor: { userId: string | null }) {
+export function assertDoctorOwnership(roleKey: string, userId: string, doctor: { userId: string | null }) {
   // Catalog "own" scope: a doctor may only act on her own clinic session.
   if (roleKey === "doctor" && doctor.userId !== userId) {
     throw new ApiError(403, "forbidden", "Doctors can only manage their own clinic session");
