@@ -1,6 +1,6 @@
 # Backend Checkpoint
 
-Last updated: 2026-06-20 (Flow 5 over-run alert — see §14)
+Last updated: 2026-06-20 (Flow 5 §13 late-pace badge + ahead-note deferral + real-mode defaults — see §14)
 
 ## 1. Current Goal
 
@@ -597,12 +597,56 @@ Verification:
   `Dr … متأخّرة ٤٠ دقيقة — ١ منتظرون سيتأثرون.` + the `[إبلاغ بالتأخّر]` action from a live `over_run` payload,
   0 console errors.
 
-### Under-run passive note (same `02_MVP_JOURNEYS` line 42, IN MVP) — NOT yet built
-The sibling "doctor is ~N min ahead — you may want to come earlier" passive note on patients' manage-links is
-also IN MVP but was outside the over-run-alert scope of this pass and is not yet implemented (the manage/arrival
-delay badge today reflects the *manual* delay broadcast, not a computed ahead-of-pace estimate). Relatedly,
-CONSTANTS §13's "late badge ≥ 5 min behind expected pace" is an auto-computed *patient* badge distinct from both
-and also not yet wired (the broadcast-delay badge covers the broadcast path). Tracked for a follow-up queue-pace slice.
+### §13 auto late-pace badge (CONSTANTS §13) — IN MVP → implemented 2026-06-20
+The patient-facing **"Doctor is running ~N min late"** badge — distinct from the operator's *manual* delay
+broadcast — is the auto signal of `CONSTANTS_AND_ENUMS.md` §13 ("fires when the doctor is ≥ 5 min behind expected
+pace, computed from the current consultation's actual-vs-expected duration") and `01_FULL_JOURNEYS` line 446
+("a 'doctor is running ~12 min late' badge when true"). Implemented this pass (no migration):
+- `loadQueueSignals` (`src/queue/signals.ts`) now also returns `paceLateMinutes` — the SAME actual-vs-expected
+  duration `loadOverRun` uses, but surfaced from **5 min** (`LATE_PACE_THRESHOLD_MINUTES`), not 30. Read-only,
+  messages no one (display-only — §0 noise law).
+- Exposed as `pace_late_minutes` on `GET /manage/{token}` and `GET /arrival/{clinic_slug}` (both schemas).
+- Consumer manage-view / arrival-view show ONE honest "running ~N min late" number = `max(manual delay broadcast,
+  pace-late)`; the "new estimate" line derives from that effective value. The badge copy was genericised
+  ("The doctor is running ~" / "الطبيب متأخّر عن موعده بحوالي") — the old string hard-coded "Dr. Yara", wrong for
+  any other doctor and newly visible now the badge auto-fires. *(The AR edit mirrors the sibling string exactly;
+  the global `writing-arabic-web-content` skill was unavailable this session, so flag for a `rezrv-arabic-audit`
+  pass.)*
+- Verified: `tests/flow5-overrun.test.ts` gained 3 pace cases (fresh→null; 3 min over→null; ~15 min over→badge);
+  full DB suite **109/109 tests pass** on isolated Neon branch `flow5-pace-verify` (one suite-level red is a
+  pre-existing `flow5-stream` afterAll teardown FK flake — passes alone, untouched file, response-only fields
+  can't cause it). Deployed (`railway up`, no migration; `/ready` green; `pace_late_minutes` in live openapi);
+  deployed smoke on a throwaway clinic: fresh arrival `pace_late_minutes:null` (key present) → backdate the seated
+  consultation 45 min (30-min service) → arrival `pace_late_minutes:15`; cleaned, 0 leftover (verified).
+
+### Under-run passive note (same `02_MVP_JOURNEYS` line 42, IN MVP) — DEFERRED (approved backlog, with reason)
+The sibling **"doctor is ~N min ahead — you may want to come earlier"** passive note on waiting patients'
+manage-links (`01_FULL_JOURNEYS` line 336/446 — no WhatsApp, no operator alert) is intentionally **not built
+this pass**, recorded here as an approved backlog item (NOT an untracked gap). Reason it is *not* the small
+sibling of the late badge:
+1. **It is not derivable from the same per-consultation signal.** "Running late" is one row — the current
+   consultation exceeding its booked duration (§13). "Ahead" has no in-progress-consultation signal; it requires
+   projecting each waiting patient's *call time* across the queue (count-ahead × expected durations, walk-in
+   positions, reorders) and comparing it to that patient's *scheduled* time — a new serve-time projection model,
+   not an extension of existing code.
+2. **Product risk / needs Ahmed's call.** The note tells a patient to physically "come earlier"; a wrong
+   projection makes them rush in and then wait — the opposite of the spec's "two honest numbers, no fake time
+   promises." The model, threshold, and anti-flapping are product-judgment calls (CLAUDE.md: "ASK Ahmed — never
+   assume"). It is also the spec's lowest-value, passive signal.
+3. **Real mode made honest now.** The manage-view previously rendered a STATIC "~20 min ahead" `aheadNote`
+   unconditionally (real + mock). It is now gated to **mock-only** so real mode never over-claims "ahead"; the
+   genuine computed note lands with the projection slice.
+
+### Frontend data-mode defaults — REAL is now the default for local dev (2026-06-20)
+So opening the local apps uses real backend data by default; the env override switches back to mock.
+- **Consumer** (`frontend_3yadti`): `NEXT_PUBLIC_BOOKING_DATA_MODE` — already defaulted to `real`
+  (`lib/api-base.ts`); set `=mock` for the in-memory funnel (QA/demo rollback). Documented in `.env.example`.
+- **Operator** (`frontend_3yadti_operator`): `NEXT_PUBLIC_OPERATOR_DATA_MODE` — **default flipped `mock`→`real`**
+  (`lib/api/client.ts`, mirroring the consumer); the wired `[clinic]` pages (Today, live queue) now read the
+  live backend by default. Set `=mock` for the dev role/scenario lens. Anything other than the literal `"mock"`
+  resolves to `"real"`. New committed `frontend_3yadti_operator/.env.example` documents it + `NEXT_PUBLIC_API_BASE_URL`
+  (defaults to the deployed Railway API; run the operator on port 3000 for the backend CORS allowlist). Mock mode
+  is preserved, not broken. Local verification: both dev servers boot real-default and serve their wired routes 200.
 
 ### CORS — pre-operator-production-deploy requirement (NOT a Flow 5 blocker)
 Backend CORS (`src/app.ts`) allowlists `http://localhost:3000`/`:3001` + the consumer Vercel origin. **Before
@@ -610,4 +654,5 @@ the operator app is deployed to production at `app.3yadti.com`, that origin must
 allowlist** (and the consumer `3yadti.com` origin once it moves off the current Vercel URL). This is a
 deploy-time config item, not a Flow 5 code gap.
 
-Commits for this over-run pass are recorded in the final report and the umbrella pointer bump.
+Commits for the over-run pass and this §13 late-pace / ahead-note-deferral / real-mode-defaults pass are
+recorded in the final reports and the umbrella pointer bumps.

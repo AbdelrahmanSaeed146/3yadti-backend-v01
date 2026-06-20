@@ -52,6 +52,7 @@ export async function getArrival(db: Db, _env: Env, clinicSlug: string, phoneRaw
         : null,
       now_serving: signals?.nowServing ?? null,
       delay_minutes: signals?.delayMinutes ?? null,
+      pace_late_minutes: signals?.paceLateMinutes ?? null,
     };
   });
 }

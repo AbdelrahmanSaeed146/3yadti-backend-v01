@@ -36,6 +36,7 @@ const ManageViewSchema = z.object({
   in_session: z.boolean(),
   now_serving: z.number().nullable(),
   delay_minutes: z.number().nullable(),
+  pace_late_minutes: z.number().nullable(),
   with_doctor: z.boolean(),
   manage_token: z.string(),
 });

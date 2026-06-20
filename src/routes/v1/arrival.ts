@@ -21,6 +21,7 @@ const ArrivalViewSchema = z.object({
     .nullable(),
   now_serving: z.number().nullable(),
   delay_minutes: z.number().nullable(),
+  pace_late_minutes: z.number().nullable(),
 });
 
 const CheckInResponse = z.object({ appointment_id: z.string().uuid(), state: z.string(), ticket_number: z.number().nullable() });

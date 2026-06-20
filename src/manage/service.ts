@@ -81,6 +81,7 @@ export async function getManageView(db: Db, env: Env, rawToken: string) {
       in_session: signals.inSession,
       now_serving: signals.nowServing,
       delay_minutes: signals.delayMinutes,
+      pace_late_minutes: signals.paceLateMinutes,
       with_doctor: appointment.state === "InConsultation",
       manage_token: rawToken,
     };

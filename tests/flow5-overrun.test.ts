@@ -5,7 +5,9 @@ import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createDb } from "../src/db/client.js";
+import { runWithTenant } from "../src/db/tenant.js";
 import { addWalkin, authorizeQueueStream, callNext, getDoctorQueue, queueSignature } from "../src/queue/service.js";
+import { loadQueueSignals } from "../src/queue/signals.js";
 import { startSession } from "../src/sessions/service.js";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -137,5 +139,41 @@ describeWithDb("Flow 5 (P4.4 #6) — over-run alert", () => {
     const after = await queueSignature(db, tenantId, session, ctx.doctorId, ctx.timezone, ctx.businessDate);
 
     expect(after).not.toBe(before);
+  });
+
+  // CONSTANTS §13 — the patient-facing auto "running ~N min late" badge fires from
+  // 5 min behind expected pace (vs the operator over-run alert at 30). It is the
+  // same actual-vs-expected duration, surfaced read-only on the manage-link /
+  // arrival page via `loadQueueSignals`.
+  const signals = () => runWithTenant(db, tenantId, (tx) => loadQueueSignals(tx, tenantId, doctorId, "Africa/Cairo"));
+
+  it("patient pace badge: a fresh consultation shows no late badge", async () => {
+    await withTenantTx((c) =>
+      c.query("update queue_entries set consultation_started_at = now() where session_doctor_id = $1 and lane = 'in_consultation'", [session]),
+    );
+    const s = await signals();
+    expect(s.inSession).toBe(true);
+    expect(s.nowServing).toBe(1);
+    expect(s.paceLateMinutes).toBeNull();
+  });
+
+  it("patient pace badge: under 5 min over expected pace shows no badge", async () => {
+    // 30-min service started 33 min ago → 3 min over (< 5) → no auto late badge.
+    await withTenantTx((c) =>
+      c.query("update queue_entries set consultation_started_at = now() - interval '33 minutes' where session_doctor_id = $1 and lane = 'in_consultation'", [session]),
+    );
+    const s = await signals();
+    expect(s.paceLateMinutes).toBeNull();
+  });
+
+  it("patient pace badge: >= 5 min behind expected pace surfaces the auto late badge", async () => {
+    // 30-min service started 45 min ago → ~15 min over → >= 5 → auto late badge.
+    await withTenantTx((c) =>
+      c.query("update queue_entries set consultation_started_at = now() - interval '45 minutes' where session_doctor_id = $1 and lane = 'in_consultation'", [session]),
+    );
+    const s = await signals();
+    expect(s.paceLateMinutes).not.toBeNull();
+    expect(s.paceLateMinutes!).toBeGreaterThanOrEqual(5);
+    expect(s.paceLateMinutes!).toBeGreaterThanOrEqual(14); // ~15 min over
   });
 });
