@@ -833,3 +833,73 @@ effect. `tsc`/`eslint`/`next build` clean. **Local real-mode headless drive (vs 
 Manual booking → doctor → real slot (٠١:٣٠) → register new number → reserve → booking **confirmed**;
 **0 new console errors** (the lone React #418 is pre-existing app-wide). Commits: backend `96c4336`,
 operator `de6d7f4`, umbrella `a5eda19`. **Next: S4 schedule & closures (CAT-02) — not started.**
+
+## 19. Flow 6 S4 — schedule & closures (CAT-02) + the two-case rule — 2026-06-21
+
+**No migration.** 0019 already seeded the perms (`availability.manage_own_free`
+owner+doctor · `availability.request` doctor · `availability.manage_any`
+owner+manager) and the `availability_exceptions` / `closures` /
+`operator_requests` tables. S4 is pure service + route + slot-engine wiring +
+frontend.
+
+**New module `src/schedule/service.ts`** + route `src/routes/v1/operator-schedule.ts`
+(clinic-scoped, RLS), mounted in `routes/v1/index.ts`. Endpoints:
+- `GET .../clinics/{id}/schedule?doctor_id=` — weekly rules + upcoming exceptions
+  + clinic closures + booking rules (lead 30 / cutoff 120, read-only — tuning is
+  Flow 8). Gated by `appointment.view`; a **doctor is forced to her own** schedule.
+- `PATCH .../clinics/{id}/availability-rules/{rule_id}` — weekly-hours edit,
+  **Category A** (existing confirmed bookings keep their slots — never displaced;
+  the template only governs future bookability). `manage_own_free` (own) /
+  `manage_any` (any); reception 403.
+- `POST .../clinics/{id}/doctors/{doctor_id}/availability-exceptions` — **the
+  two-case rule**. No bookings in range → **applied** instantly & silently
+  (Category A). Bookings in range → a doctor (`availability.request`) creates an
+  **`operator_request`** (pending; the exception is NOT applied — owner/manager
+  execute it from the Flow 8 Requests inbox), an owner/manager (`manage_any`)
+  **executes**: inserts the exception(s) + cancels each affected booking with one
+  patient-touch (the bulk cost popup), opted-out patients left for a manual call.
+  `day_off` supports a multi-day vacation **range** (`exception_date`+`end_date`)
+  → one row per date, one request/execute for the whole range. A doctor on a
+  PEER's schedule → 403; reception → 403.
+- `DELETE .../clinics/{id}/availability-exceptions/{exception_id}` — re-opens the
+  date (no patient-touch).
+- `POST .../clinics/{id}/closures` — **owner/manager only** (`manage_any`; no
+  doctor request path). Clinic-wide (branch null) or per-branch; bulk-cancels
+  affected bookings across ALL doctors in range. `DELETE .../closures/{id}` re-opens.
+
+**Slot engine wired** (`booking/slots.ts` `listDoctorSlots` + `booking/service.ts`
+`slotIsBookable`): the working window for a date is the weekly rule UNLESS a
+`day_off`/closure removes it or a `custom_hours` exception replaces it — so a
+blocked date / holiday offers **no slots** to the patient funnel or the operator.
+Exported `cancelAppointmentInTx` from `bookings/service.ts` as the shared
+bulk-cancel primitive (reuses the S2 single-cancel machinery: transition →
+CancelledByClinic, one patient-touch ledger row, audit category B, waitlist offer).
+
+**Tests** `tests/flow6-schedule.test.ts` (12): schedule read + doctor own-scope;
+weekly PATCH (owner ok / doctor own ok / reception 403); CASE 1 free-date instant;
+slot-engine removal + re-open; CASE 2 doctor → request (booking untouched, no
+exception applied); CASE 2 owner → execute (exception applied + booking cancelled +
+1 message); doctor-peer + reception 403; closure execute across doctors + opt-out
+manual split; reception/doctor closure 403; manager free-date closure applied;
+multi-day range (one exception row per date, both dates blocked). **Full DB suite
+159/159** on isolated Neon branch `flow6-s4-verify` (`br-square-dust-as0f9rzz`).
+
+**Deploy:** `railway up` (no migration; `/ready` passed). Deployed E2E smoke
+(schedule read → weekly PATCH → manual booking → owner execute day_off over the
+booked date → booking cancelled + slots gone → closure on a free date → schedule
+reflects both) passed.
+
+**Frontend (operator)** `app/(app)/[clinic]/schedule/page.tsx` real-mode path
+behind `operatorDataMode()` (mock preserved): RealSchedule renders real weekly
+hours / upcoming exceptions / closures / booking rules; the vacation-block action
+calls the exception API and the page chooses the affordance by the **real session
+role** (doctor "Save → request" · owner/manager "Execute over bookings" · free
+date instant block) with the backend authoritative on applied/requested/executed;
+closures owner/manager only; a real per-rule weekly-hours editor PATCHes changed
+rules. Token/tenant/role resolve in a post-hydration effect (the S3 SSR-null
+lesson). `client.ts` gains the S4 fns + types. `tsc`/`eslint`/`next build` clean.
+**Local real-mode headless drive (vs deployed API):** schedule loads → EXECUTE
+over a booked date through the UI → booking **cancelled** (API-verified) → INSTANT
+block on a free date → CLOSURE; **0 new console errors** (the lone React #418 is
+pre-existing app-wide). All `f6s4-%` prod smoke/UI data purged (0 leftover).
+Commits: backend `bb2d5db`, operator `d9030f3`. **Flow 6 is COMPLETE (S0–S4).**
