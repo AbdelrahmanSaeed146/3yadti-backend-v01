@@ -19,9 +19,13 @@ import type { DbTransaction } from "../db/tenant.js";
  * Range overlap (not exact-start) is what keeps a 40-min service from being
  * double-booked by a 20-min service starting 20 minutes in.
  *
- * availability_exceptions / closures / breaks do not exist in the schema yet
- * (Flow 6), so vacations/holidays/breaks are not subtracted here — only weekly
- * rules, the lead-time window, taken appointments, and active holds.
+ * On top of the weekly rules the engine subtracts the Flow 6 · S4 schedule
+ * overrides for the requested date:
+ *   - day_off exception (per doctor/branch) → that branch is removed for the day
+ *   - custom_hours exception → REPLACES the weekly window for that branch/date
+ *     (multiple rows = a split shift)
+ *   - closure (clinic-wide branch_id NULL, or per-branch) → the branch is removed
+ * Then the lead-time window, taken appointments, and active holds, as before.
  */
 
 const LEAD_TIME_MINUTES = 30;
@@ -51,21 +55,47 @@ export async function listDoctorSlots(
   tx: DbTransaction,
   input: { doctorId: string; branchId?: string | null; day: string; timezone: string; serviceDurationMinutes: number },
 ): Promise<DoctorSlot[]> {
-  const branchFilter = input.branchId ? sql`AND r.branch_id = ${input.branchId}::uuid` : sql``;
+  const ruleBranchFilter = input.branchId ? sql`AND r.branch_id = ${input.branchId}::uuid` : sql``;
+  const excBranchFilter = input.branchId ? sql`AND e.branch_id = ${input.branchId}::uuid` : sql``;
   const dur = input.serviceDurationMinutes;
 
   const result = await tx.execute(sql`
-    WITH rules AS (
+    WITH windows AS (
+      -- custom_hours overrides REPLACE the weekly window for that branch/date
+      SELECT e.branch_id, e.start_time, e.end_time
+      FROM availability_exceptions e
+      WHERE e.doctor_id = ${input.doctorId}::uuid
+        AND e.exception_date = ${input.day}::date
+        AND e.kind = 'custom_hours'
+        ${excBranchFilter}
+        AND NOT EXISTS (
+          SELECT 1 FROM closures c
+          WHERE ${input.day}::date BETWEEN c.starts_on AND c.ends_on
+            AND (c.branch_id IS NULL OR c.branch_id = e.branch_id)
+        )
+      UNION ALL
+      -- weekly rule, only where there is NO override (day_off / custom_hours) and no closure
       SELECT r.branch_id, r.start_time, r.end_time
       FROM availability_rules r
       WHERE r.doctor_id = ${input.doctorId}::uuid
         AND r.status = 'active'
         AND r.day_of_week = EXTRACT(DOW FROM ${input.day}::date)::int
-        ${branchFilter}
+        ${ruleBranchFilter}
+        AND NOT EXISTS (
+          SELECT 1 FROM availability_exceptions e2
+          WHERE e2.doctor_id = r.doctor_id AND e2.branch_id = r.branch_id
+            AND e2.exception_date = ${input.day}::date
+            AND e2.kind IN ('day_off', 'custom_hours')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM closures c
+          WHERE ${input.day}::date BETWEEN c.starts_on AND c.ends_on
+            AND (c.branch_id IS NULL OR c.branch_id = r.branch_id)
+        )
     ),
     grid AS (
       SELECT r.branch_id, gs AS local_start
-      FROM rules r,
+      FROM windows r,
       LATERAL generate_series(
         (${input.day}::date + r.start_time)::timestamp,
         (${input.day}::date + r.end_time)::timestamp - make_interval(mins => ${dur}),

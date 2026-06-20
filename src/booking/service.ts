@@ -655,8 +655,11 @@ export async function appointmentRangeConflict(tx: DbTransaction, doctorId: stri
 
 /**
  * A requested start is bookable when it sits on the SERVICE-duration grid within
- * an active weekly rule's working hours and is at least the lead time away. The
- * grid is anchored at the rule's start_time and steps by the service duration —
+ * a working window for that date and is at least the lead time away. The window
+ * is the weekly rule's hours UNLESS the Flow 6 · S4 schedule overrides change the
+ * date: a day_off / closure removes the date entirely, and a custom_hours
+ * exception replaces the weekly window for that branch. The grid is anchored at
+ * the window start and steps by the service duration —
  * availability_rules.slot_duration_minutes plays no part once a service is chosen.
  */
 export async function slotIsBookable(
@@ -670,16 +673,43 @@ export async function slotIsBookable(
   const result = await tx.execute(sql`
     WITH local AS (
       SELECT (${input.startsAt.toISOString()}::timestamptz AT TIME ZONE ${input.timezone}) AS ts
+    ),
+    windows AS (
+      SELECT e.start_time, e.end_time
+      FROM availability_exceptions e, local l
+      WHERE e.doctor_id = ${input.doctorId}::uuid
+        AND e.branch_id = ${input.branchId}::uuid
+        AND e.exception_date = l.ts::date
+        AND e.kind = 'custom_hours'
+        AND NOT EXISTS (
+          SELECT 1 FROM closures c
+          WHERE l.ts::date BETWEEN c.starts_on AND c.ends_on
+            AND (c.branch_id IS NULL OR c.branch_id = e.branch_id)
+        )
+      UNION ALL
+      SELECT r.start_time, r.end_time
+      FROM availability_rules r, local l
+      WHERE r.doctor_id = ${input.doctorId}::uuid
+        AND r.branch_id = ${input.branchId}::uuid
+        AND r.status = 'active'
+        AND r.day_of_week = EXTRACT(DOW FROM l.ts)::int
+        AND NOT EXISTS (
+          SELECT 1 FROM availability_exceptions e2
+          WHERE e2.doctor_id = r.doctor_id AND e2.branch_id = r.branch_id
+            AND e2.exception_date = l.ts::date
+            AND e2.kind IN ('day_off', 'custom_hours')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM closures c
+          WHERE l.ts::date BETWEEN c.starts_on AND c.ends_on
+            AND (c.branch_id IS NULL OR c.branch_id = r.branch_id)
+        )
     )
     SELECT 1
-    FROM availability_rules r, local l
-    WHERE r.doctor_id = ${input.doctorId}::uuid
-      AND r.branch_id = ${input.branchId}::uuid
-      AND r.status = 'active'
-      AND r.day_of_week = EXTRACT(DOW FROM l.ts)::int
-      AND l.ts::time >= r.start_time
-      AND (l.ts::time + make_interval(mins => ${input.serviceDurationMinutes})) <= r.end_time
-      AND mod((EXTRACT(EPOCH FROM (l.ts::time - r.start_time)) / 60)::int, ${input.serviceDurationMinutes}) = 0
+    FROM windows w, local l
+    WHERE l.ts::time >= w.start_time
+      AND (l.ts::time + make_interval(mins => ${input.serviceDurationMinutes})) <= w.end_time
+      AND mod((EXTRACT(EPOCH FROM (l.ts::time - w.start_time)) / 60)::int, ${input.serviceDurationMinutes}) = 0
     LIMIT 1
   `);
 

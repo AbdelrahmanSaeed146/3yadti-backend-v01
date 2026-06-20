@@ -401,6 +401,54 @@ export async function cancelBooking(db: Db, userId: string, clinicId: string, bo
   return { booking: await getBookingDetail(db, userId, clinicId, bookingId), patient_touch: touch };
 }
 
+/**
+ * Cancel ONE active appointment inside an existing tenant-scoped transaction —
+ * the shared primitive for the Flow 6 S4 BULK schedule-change paths (a doctor
+ * day-off / clinic closure executed over booked dates). Reuses the same machinery
+ * as the single S2 cancel: transition → CancelledByClinic, an optional ONE
+ * patient-touch message (the caller decides per the bulk cost popup: [cancel via
+ * system] messages, [manual] / opted-out patients do not), an audit row, and a
+ * waitlist offer. Skips silently if the appointment is no longer cancellable.
+ */
+export async function cancelAppointmentInTx(
+  tx: DbTransaction,
+  clinicId: string,
+  userId: string,
+  appointmentId: string,
+  opts: { notify: boolean; reason: string; auditAction?: string; auditMetadata?: Record<string, unknown> },
+): Promise<{ cancelled: boolean; touch: PatientTouchResult | null }> {
+  const appointment = await loadAppointment(tx, appointmentId);
+  if (!ACTIVE_STATES.includes(appointment.state)) {
+    return { cancelled: false, touch: null };
+  }
+  await transitionAppointment(tx, {
+    appointmentId,
+    tenantId: clinicId,
+    fromStates: ACTIVE_STATES,
+    toState: "CancelledByClinic",
+    reason: opts.reason,
+    actorUserId: userId,
+  });
+  const touch = opts.notify ? await patientTouchNotify(tx, clinicId, appointment, "appointment_cancelled_clinic") : null;
+  await writeAuditLog(tx, {
+    tenantId: clinicId,
+    actorUserId: userId,
+    action: opts.auditAction ?? "booking.cancel",
+    targetType: "appointment",
+    targetId: appointmentId,
+    requestId: currentRequestId(),
+    metadata: {
+      category: "B_patient_touch",
+      bulk: true,
+      reason: opts.reason,
+      costPreview: { messaged: touch?.messaged ?? false, creditCost: touch?.credit_cost ?? 0 },
+      ...(opts.auditMetadata ?? {}),
+    },
+  });
+  await enqueueWaitlistOffer(clinicId, appointment);
+  return { cancelled: true, touch };
+}
+
 export async function rescheduleBooking(
   db: Db,
   userId: string,
