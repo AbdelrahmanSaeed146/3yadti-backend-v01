@@ -134,6 +134,13 @@
       "when": 1782039600000,
       "tag": "0018_flow5_foundations",
       "breakpoints": false
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1782040500000,
+      "tag": "0019_flow6_foundations",
+      "breakpoints": false
     }
   ]
 }

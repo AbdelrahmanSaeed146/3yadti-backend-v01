@@ -698,3 +698,40 @@ ahead note (`§14`). Verification: consumer `tsc`+`lint`+`build` clean (1 pre-ex
 operator `lint`+`build` clean. No automated browser drive available; changes are targeted conditional/prop
 edits on already-accepted render paths. **Verdict: Flows 0–5 now real-mode-clean with only approved,
 documented deferrals.**
+
+## 16. Flow 6 S0 — Bookings & Schedule foundations — 2026-06-20
+
+Migration **`0019_flow6_foundations.sql`** (additive only). Three new tenant-RLS tables:
+- **`availability_exceptions`** — per-doctor, per-date override of the weekly `availability_rules`
+  (`kind` = `day_off` | `custom_hours`; multiple `custom_hours` rows = split shift). CHECK enforces a
+  window for `custom_hours`. Slot engine will read these on top of rules + closures (wired in S4).
+- **`closures`** — clinic-wide (`branch_id` NULL) or per-branch closed date ranges (holidays); inclusive
+  `[starts_on, ends_on]`, CHECK `ends_on >= starts_on`.
+- **`operator_requests`** — escalation/request records (doctor over BOOKED dates → request; owner/manager
+  cost + execute/decline in Flow 8). `type`/`target_kind` free text (known: availability_change, closure,
+  cancel, reschedule, reassign); `status` constrained (pending|executed|declined|cancelled|stale);
+  `payload`/`cost_preview` jsonb; `last_pinged_at` for the stale re-ping job.
+
+All three: `ENABLE` + `FORCE` RLS + `<table>_tenant_isolation` policy + `app_runtime` CRUD grants (0018 pattern).
+
+**No holds change needed:** `appointment_holds.hold_type` already carries `'operator'` (0009) and the
+`ex_appointment_holds_active_range` EXCLUDE constraint already rejects an operator hold overlapping an active
+patient pencil hold (CONSTANTS §8: patient pencil-hold > operator hold). Proven by a Flow 6 S0 test.
+
+**RBAC seed (PERMISSIONS_SEED_CATALOG §1 + §8):** 9 new permissions — `appointment.create/cancel/reschedule/
+reassign/bulk_cancel_day`, `hold.create_release`, `availability.manage_own_free/request/manage_any`. Grants:
+owner 8 · manager 7 · reception 5 · doctor 3 (doctors never cancel/reschedule/reassign — Round 29; doctor
+gets own holds + own free schedule + `availability.request` only).
+
+**Tests:** `tests/flow6-foundations.test.ts` (13) — catalog seed + per-role grant counts, requirePermission
+resolve/403/404, RLS force+policy+cross-tenant isolation on all 3 tables, the 4 new CHECK constraints, and
+operator-hold precedence (reject overlap with active pencil; allow once released). Full DB suite **122/122**
+on isolated Neon branch `flow6-s0-verify` (cloned from prod). Fixed one pre-existing **time-of-day-fragile**
+Flow 4 test (`flow4-self-service` arrival check-in): it moved the appointment to `now()+2h`, which crosses
+Cairo-local midnight when the suite runs late in the UTC evening (arrival lookup compares clinic-local dates),
+producing a spurious 404. Now anchors to clinic-local **noon today** via the tenant timezone — deterministic.
+Not caused by 0019 (purely additive); product code (`arrival/service.ts`) was correct.
+
+**Deploy:** `npm run db:migrate` applied 0019 to the production branch `br-gentle-smoke-aspc684i` (direct
+endpoint). Verified on prod: 3 tables, 9 permissions, 23 grants, 3 RLS policies. Live `/ready` + `/health`
+green. No `railway up` for S0 — no new routes yet; the running code is unchanged. Code deploy lands with S1.

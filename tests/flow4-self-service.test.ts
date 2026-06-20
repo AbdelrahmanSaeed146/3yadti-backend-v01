@@ -278,8 +278,18 @@ describeWithDb("Flow 4 — manage, profile, waitlist, reviews, arrival", () => {
   it("check-in marks Arrived only with a valid clinic QR token", async () => {
     const phone = trackPhone(uniquePhone());
     const booking = await bookAppointment(phone, 6);
-    // Move the appointment to today so the arrival lookup finds it.
-    await adminExec("update appointments set starts_at = now() + interval '2 hours', ends_at = now() + interval '150 minutes' where id = $1", [booking.appointmentId]);
+    // Move the appointment to clinic-local NOON today so the arrival lookup
+    // (which compares clinic-local dates, arrival/service.ts) finds it. Anchoring
+    // to local noon — not now()+Nh — keeps the test deterministic when it runs
+    // late in the UTC evening (now()+2h would otherwise cross Cairo midnight).
+    await adminExec(
+      `update appointments a
+         set starts_at = (date_trunc('day', now() at time zone t.timezone) + interval '12 hours') at time zone t.timezone,
+             ends_at   = (date_trunc('day', now() at time zone t.timezone) + interval '12 hours 30 minutes') at time zone t.timezone
+       from tenants t
+       where a.id = $1 and t.id = a.tenant_id`,
+      [booking.appointmentId],
+    );
 
     // The manage link can never check in: a non-QR (random) token is rejected.
     const noQr = await app.request(`/v1/arrival/${clinicSlug}/check-in`, {

@@ -854,6 +854,96 @@ export const appointmentManageTokens = pgTable(
   }),
 );
 
+// --- Flow 6: schedule exceptions, closures, and operator requests (tenant RLS) ---
+
+// Per-doctor, per-date override of the weekly availability_rules. kind:
+//   day_off       → doctor is off that date (suppresses the weekly rule)
+//   custom_hours  → replace/extend that date's hours (multiple rows = split shift)
+// The slot engine reads these on top of availability_rules + closures.
+export const availabilityExceptions = pgTable(
+  "availability_exceptions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    doctorId: uuid("doctor_id")
+      .notNull()
+      .references(() => doctors.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    exceptionDate: date("exception_date").notNull(),
+    kind: text("kind").notNull(),
+    startTime: time("start_time"),
+    endTime: time("end_time"),
+    slotDurationMinutes: integer("slot_duration_minutes"),
+    reason: text("reason"),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantDoctorDateIdx: index("idx_availability_exceptions_tenant_doctor_date").on(table.tenantId, table.doctorId, table.exceptionDate),
+  }),
+);
+
+// Clinic-wide (branch_id NULL) or per-branch closed date ranges (holidays).
+// Inclusive [starts_on, ends_on]; single day → equal. The slot engine treats
+// every date in range as closed for the affected branch(es).
+export const closures = pgTable(
+  "closures",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "cascade" }),
+    startsOn: date("starts_on").notNull(),
+    endsOn: date("ends_on").notNull(),
+    reason: text("reason"),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantBranchStartsIdx: index("idx_closures_tenant_branch_starts").on(table.tenantId, table.branchId, table.startsOn),
+  }),
+);
+
+// Escalation/request records. A lower-permission actor (typically a doctor over
+// BOOKED dates) raises a request; owner/manager cost + execute or decline
+// (the Flow 8 requests screen). `type`/`target_kind` are free text — known
+// types: availability_change, closure, cancel, reschedule, reassign. Only
+// `status` is constrained.
+export const operatorRequests = pgTable(
+  "operator_requests",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    type: text("type").notNull(),
+    status: text("status").notNull().default("pending"),
+    requestedByUserId: uuid("requested_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    doctorId: uuid("doctor_id").references(() => doctors.id, { onDelete: "set null" }),
+    targetKind: text("target_kind"),
+    targetId: uuid("target_id"),
+    payload: jsonb("payload").notNull().default({}),
+    costPreview: jsonb("cost_preview"),
+    resolution: text("resolution"),
+    resolvedByUserId: uuid("resolved_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    lastPingedAt: timestamp("last_pinged_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantStatusIdx: index("idx_operator_requests_tenant_status_created").on(table.tenantId, table.status, table.createdAt),
+    tenantDoctorIdx: index("idx_operator_requests_tenant_doctor").on(table.tenantId, table.doctorId),
+  }),
+);
+
 // --- Waitlist (tenant RLS) ---
 
 export const waitlistEntries = pgTable(
