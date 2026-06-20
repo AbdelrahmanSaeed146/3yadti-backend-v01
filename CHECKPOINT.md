@@ -735,3 +735,50 @@ Not caused by 0019 (purely additive); product code (`arrival/service.ts`) was co
 **Deploy:** `npm run db:migrate` applied 0019 to the production branch `br-gentle-smoke-aspc684i` (direct
 endpoint). Verified on prod: 3 tables, 9 permissions, 23 grants, 3 RLS policies. Live `/ready` + `/health`
 green. No `railway up` for S0 — no new routes yet; the running code is unchanged. Code deploy lands with S1.
+
+## 17. Flow 6 S1 + S2 — Bookings calendar (OPR-07) + detail & patient-touch (OPR-08) — 2026-06-20
+
+Migration **`0020_flow6_patient_view_perms.sql`** (RBAC seed only): `patient.view` + `patient.view_phone`
+(catalog §3, owner/manager/reception/doctor; doctor own-scope enforced in the service) — the bookings phone
+column + profile link need them now; Flow 7 reuses the keys.
+
+**New module `src/bookings/service.ts`** + route **`src/routes/v1/operator-bookings.ts`** (clinic-scoped, RLS).
+Endpoints (note: clinic-scoped paths, not the plan's bare `/bookings/{id}` — RLS needs the tenant in the
+path and the frontend always has the clinic slug):
+- `GET /v1/operator/clinics/{clinic_id}/bookings` — calendar (S1): day/week window OR a name/phone `search`
+  that BYPASSES the window (find-by-phone across the horizon). `appointment.view`; **doctors scoped to own**.
+  Callable phone gated by `patient.view_phone` (null + `can_see_phone:false` otherwise). State/source mapped
+  to the frontend enums; `dependent` = patient ∈ dependents; `reminders_off` from patient_clinic_profiles.
+- `GET …/bookings/{booking_id}` — detail (OPR-08); a doctor opening a peer's booking gets 404.
+- `POST …/bookings/{booking_id}/check-in` — `queue.manage` (front-desk), silent Category A → CheckedIn.
+- `POST …/bookings/{booking_id}/cancel` — `appointment.cancel`; → CancelledByClinic; **one** patient-touch
+  ledger row + audit (category B + cost-preview decision); enqueues a waitlist offer; **no cutoff guard
+  (staff bypass)**.
+- `POST …/bookings/{booking_id}/reschedule {starts_at}` — `appointment.reschedule`; frees old → Rescheduled,
+  inserts new Confirmed (re-points the manage token), one patient-touch; staff bypass cutoff.
+- `POST …/bookings/{booking_id}/reassign {doctor_id}` — `appointment.reassign`; validates target doctor free
+  (range-conflict pre-check + EXCLUDE), same state/time, one patient-touch.
+- `GET …/doctors/{doctor_id}/slots?day=&service_id=` — bookable slots for the reschedule picker.
+Doctors never cancel/reschedule/reassign (no permission → 403). Each patient-touch fires EXACTLY ONE ledger
+row (queued on paid tier / skipped on Free) — reuses `recordPatientMessage` + the state machine.
+
+**Tests** `tests/flow6-bookings.test.ts` (15): list day-window + phone gating + find-by-phone + dependent
+flag + doctor-own scoping; detail + doctor-peer 404; check-in (reception ok, doctor 403, silent);
+cancel (staff bypass cutoff, doctor 403, one ledger + audit category B); reschedule (new id, old Rescheduled,
+one ledger, doctor 403); reassign (409 when target busy, happy path → new doctor + one ledger, doctor 403);
+slots reader. Full DB suite **137/137** on isolated Neon branch `flow6-s1s2-verify` (deleted).
+
+**Deploy:** 0020 applied to prod; `railway up` deployed S1/S2 (deploy `0cf65e73` SUCCESS). Deployed E2E smoke
+(register → clinic → funnel booking → list+phone → search-by-phone → detail → slots → reschedule → reassign →
+check-in → cancel, all patient-touch correct) passed; smoke data cleaned (0 leftover).
+
+**Frontend (operator):** OPR-07 + OPR-08 wired to real API behind `operatorDataMode()` (mock preserved).
+`client.ts` Flow 6 fns + `OperatorBooking`/slot types; bookings page real-mode hook (fetches −7…+60d window +
+real doctors, maps to the mock `Booking` shape, client filters unchanged) ; manual-booking + bulk-cancel are
+**mock-only** (S3 / M-REQ not built — never a broken/faked button in real); detail drawer's four actions call
+the API in real mode, reschedule uses real slots, reassign uses real doctors; `SlotPicker` gained an optional
+`slots` prop; `Booking` gained optional `doctorName`/`serviceId`/`startsAt`. `eslint` + `next build` clean.
+**Local real-mode verification (headless Chrome vs deployed API):** real booking renders (patient/doctor/
+phone, "results across all days", Confirmed), detail drawer opens with EGP 200 — **0 NEW console errors**. The
+one React #418 hydration warning is **pre-existing app-wide** (identical on untouched `/today` + `/queue` —
+operator locale/digits SSR-vs-client init; standing debt, out of S1/S2 scope).
