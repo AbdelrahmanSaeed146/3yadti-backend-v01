@@ -1,6 +1,6 @@
 # Backend Checkpoint
 
-Last updated: 2026-06-19 (Flow 3 — see §12)
+Last updated: 2026-06-20 (Flow 5 over-run alert — see §14)
 
 ## 1. Current Goal
 
@@ -545,3 +545,69 @@ gate when real-mode-with-no-token (never mock). Verified in a headless browser. 
 verified via the deployed API. All prod E2E seed data deleted (0 leftover; `medical` back to 0 appts).
 Report: `frontend_3yadti/testsprite_tests/testsprite-mcp-test-report.md`. Vercel still untouched (frontend
 stays local).
+
+## 14. Flow 5 — Operator Today / Live Queue / Walk-ins / Delay / Over-run / Live signals (COMPLETE, deployed 2026-06-20)
+
+Flow 5 (slices S0–S6) is implemented end-to-end (backend + operator/consumer frontend), DB-verified on
+isolated Neon branches, deployed, and live-smoked. S0–S3 (Today dashboard; Start/Close + force-close; the
+live queue: call-next / one-in-consultation / mark-seen / no-show / reorder / not-arrived; walk-ins with
+skip-OTP) and S4–S6 (delay broadcast, SSE live-queue stream, patient manage/arrival live signals) landed
+earlier (backend `b72c78b`, operator `59f306b`, consumer `e4ab20b`, umbrella `7698847`).
+
+### Over-run alert (P4.4 #6) — IN MVP, NOT deferred → implemented 2026-06-20
+A prior hand-off listed the "auto over-run alert" as a remaining nicety. Re-checked against the docs: it
+is **explicitly IN the MVP, not deferred**, so it was implemented (not recorded as deferred):
+- `docs/product/02_MVP_JOURNEYS.md` line 42 — `| Over-run alert (to reception + owner) / under-run passive note | IN |`.
+  (Deferred rows in that same table are tagged "AFTER — Wave 3": recurring patients line 44, Lobby TV line 46.)
+- `docs/product/01_FULL_JOURNEYS_BY_PERSPECTIVE.md` §P4.4 #6 + the P9 system-actions table (line 635):
+  "Doctor 30 min over → over-run alert to reception + owner → once, not repeatedly; humans decide the broadcast."
+- `02_MVP_JOURNEYS.md` line 176 confirms the only P9 behaviors deferred are broadcast fire-time re-validation,
+  clinic-number quality auto-pause, department tickets, and inactivity auto-anonymize — the over-run alert runs
+  from day one.
+
+Design (no migration — derived read-only from existing columns):
+- `loadOverRun` (`src/queue/service.ts`): the in_consultation entry's `consultation_started_at` + the
+  appointment service's `duration_minutes`; over-run minutes = now − (start + duration); fires at ≥ 30
+  (`OVERRUN_THRESHOLD_MINUTES`). Returns `{minutes, waitingCount, ticket, entryId}`, else null (no one
+  seated / unknown start / under threshold).
+- Role-gated on the backend to **reception + owner only** (`canSeeOverRun`: roleKey `owner`|`reception`) —
+  never the doctor (she's in the room), not the ops manager — matching the spec recipients. Exposed as
+  `over_run` on `GET /v1/operator/clinics/{id}/doctors/{doctor_id}/queue` (null for everyone else). The
+  queue *action* responses return null (a freshly-seated consultation can't be over-run; the alert surfaces
+  via the board read / signature refetch).
+- `queueSignature` gained an over-run boolean term so a **healthy SSE pushes a `change`** the moment a
+  consultation crosses the line (time alone mutates no row, so nothing else would fire it; the 60s poll is
+  only the SSE-error fallback).
+- Operator frontend (`app/(app)/[clinic]/queue/page.tsx`, `lib/api/client.ts`): the existing one-time
+  `OverrunBanner` ([Broadcast delay] → the delay modal / [Dismiss]) now fires in **real** mode from
+  `over_run`, keyed by `entryId` so a dismissed alert re-appears only for the NEXT over-running consultation.
+  Real mode shows it purely on backend presence (the dev role lens is cosmetic; the backend is authoritative);
+  mock keeps the role-lens gate.
+
+Verification:
+- Backend `tests/flow5-overrun.test.ts` — fresh→null; ≥30 over→alert for owner+reception, null for the
+  doctor; signature flips on crossing. Full DB suite **68 passed / 38 skipped, 0 failed** on an isolated Neon
+  branch (`--testTimeout=30000`; the lone `flow5-walkin` "next gap" slowness is a pre-existing shared-compute
+  flake — passes alone, and also fails with this file removed — not caused by this change). `typecheck` + `build` clean.
+- Deploy: `railway up --service api` (working tree); `/ready` all green; **no migration**.
+- Deployed smoke: a fresh consultation returns `over_run:null` (the field serializes through the live OpenAPI
+  route); SSE 200 + frame; a scoped backdated consultation returns `over_run {minutes≈35, ticket:"1",
+  waiting_count:1}`. Two throwaway smoke clinics created + deleted — 0 leftover, verified twice.
+- Operator real-mode browser drive (headless Chrome → local real build → deployed backend): the board rendered
+  `Dr … متأخّرة ٤٠ دقيقة — ١ منتظرون سيتأثرون.` + the `[إبلاغ بالتأخّر]` action from a live `over_run` payload,
+  0 console errors.
+
+### Under-run passive note (same `02_MVP_JOURNEYS` line 42, IN MVP) — NOT yet built
+The sibling "doctor is ~N min ahead — you may want to come earlier" passive note on patients' manage-links is
+also IN MVP but was outside the over-run-alert scope of this pass and is not yet implemented (the manage/arrival
+delay badge today reflects the *manual* delay broadcast, not a computed ahead-of-pace estimate). Relatedly,
+CONSTANTS §13's "late badge ≥ 5 min behind expected pace" is an auto-computed *patient* badge distinct from both
+and also not yet wired (the broadcast-delay badge covers the broadcast path). Tracked for a follow-up queue-pace slice.
+
+### CORS — pre-operator-production-deploy requirement (NOT a Flow 5 blocker)
+Backend CORS (`src/app.ts`) allowlists `http://localhost:3000`/`:3001` + the consumer Vercel origin. **Before
+the operator app is deployed to production at `app.3yadti.com`, that origin must be added to the CORS
+allowlist** (and the consumer `3yadti.com` origin once it moves off the current Vercel URL). This is a
+deploy-time config item, not a Flow 5 code gap.
+
+Commits for this over-run pass are recorded in the final report and the umbrella pointer bump.

@@ -51,6 +51,15 @@ const QueueRowSchema = z.object({
   dependent: z.boolean(),
 });
 
+const OverRunSchema = z
+  .object({
+    minutes: z.number().int(),
+    waiting_count: z.number().int(),
+    ticket: z.string(),
+    entry_id: z.string().uuid(),
+  })
+  .nullable();
+
 const QueueSchema = z.object({
   doctor_id: z.string().uuid(),
   doctor_name: z.string(),
@@ -60,6 +69,9 @@ const QueueSchema = z.object({
   started_at: z.string().datetime().nullable(),
   business_date: z.string(),
   rows: z.array(QueueRowSchema),
+  // P4.4 #6: present (non-null) only for reception + owner when the live
+  // consultation is >= 30 min over its expected end.
+  over_run: OverRunSchema,
 });
 
 const QueueResponseSchema = z.object({ queue: QueueSchema });
@@ -262,6 +274,14 @@ function queueResponse(queue: QueueView) {
     status: queue.status,
     started_at: queue.startedAt,
     business_date: queue.businessDate,
+    over_run: queue.overRun
+      ? {
+          minutes: queue.overRun.minutes,
+          waiting_count: queue.overRun.waitingCount,
+          ticket: queue.overRun.ticket,
+          entry_id: queue.overRun.entryId,
+        }
+      : null,
     rows: queue.rows.map((row) => ({
       id: row.id,
       ticket: row.ticket,

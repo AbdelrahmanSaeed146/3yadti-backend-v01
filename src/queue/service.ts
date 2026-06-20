@@ -84,6 +84,22 @@ export interface QueueRowView {
   dependent: boolean;
 }
 
+/**
+ * Flow 5 (P4.4 #6) — the over-run alert. When the patient currently in
+ * consultation has been in the room ~30 min past the service's expected
+ * duration, the board surfaces a one-time alert to reception + the owner.
+ */
+export interface OverRun {
+  /** Whole minutes the current consultation is past its expected end (>= threshold). */
+  minutes: number;
+  /** Waiting + called patients who will be delayed by the over-run. */
+  waitingCount: number;
+  /** The over-running consultation's ticket (for display). */
+  ticket: string;
+  /** Stable id of the in-consultation entry (lets the client alert once per consultation). */
+  entryId: string;
+}
+
 export interface QueueView {
   doctorId: string;
   doctorName: string;
@@ -93,7 +109,14 @@ export interface QueueView {
   startedAt: string | null;
   businessDate: string;
   rows: QueueRowView[];
+  /** Set only for reception + owner when the live consultation is >= 30 min over. */
+  overRun: OverRun | null;
 }
+
+// P4.4 #6 / P9: the system raises the over-run alert once the live consultation
+// runs ~30 minutes past its expected end (service duration). "~30 min" is the
+// product threshold; humans decide whether to broadcast.
+const OVERRUN_THRESHOLD_MINUTES = 30;
 
 // ---------------------------------------------------------------- read
 
@@ -112,7 +135,10 @@ export async function getDoctorQueue(db: Db, userId: string, clinicId: string, d
     if (sessionDoctor) {
       await syncQueue(tx, clinicId, sessionDoctor, meta.timezone, businessDate);
       const rows = await queueRows(tx, clinicId, sessionDoctor.id, meta.timezone);
-      return sessionView(doctor.displayName, doctorId, branchId, sessionDoctor, businessDate, rows);
+      // The over-run alert is for reception + the owner only — never the doctor
+      // (she's in the room) and not the ops manager (P4.4 #6 / P9).
+      const overRun = canSeeOverRun(roleKey) ? await loadOverRun(tx, sessionDoctor.id) : null;
+      return sessionView(doctor.displayName, doctorId, branchId, sessionDoctor, businessDate, rows, overRun);
     }
 
     // No session yet — show today's bookings as a read-only preview (the
@@ -127,6 +153,7 @@ export async function getDoctorQueue(db: Db, userId: string, clinicId: string, d
       startedAt: null,
       businessDate,
       rows,
+      overRun: null,
     };
   });
 }
@@ -647,8 +674,11 @@ export async function authorizeQueueStream(
  * operator refetch the board: the session row, the queue entries (count +
  * latest touch), today's canonical appointment set+states for the doctor (so an
  * out-of-band Flow-4 door check-in shows up even before the projection syncs),
- * and the latest queue event (call-next / delay broadcast / close …). The SSE
- * handler emits a `change` only when this string differs.
+ * the latest queue event (call-next / delay broadcast / close …), and an
+ * over-run flag that flips the moment the live consultation crosses 30 min past
+ * its expected end (so the over-run alert surfaces even with a healthy SSE — no
+ * other change would otherwise fire). The handler emits a `change` only when
+ * this string differs.
  */
 export async function queueSignature(
   db: Db,
@@ -668,7 +698,15 @@ export async function queueSignature(
                   WHERE a.tenant_id = ${clinicId}::uuid AND a.doctor_id = ${doctorId}::uuid
                     AND (a.starts_at AT TIME ZONE ${timezone})::date = ${businessDate}::date
                     AND a.state IN (${sql.raw(IN_PLAY_STATES)})), '') || '|' ||
-        coalesce((SELECT max(extract(epoch from qev.created_at))::text FROM queue_events qev WHERE qev.session_doctor_id = ${sessionDoctorId}::uuid), '0')
+        coalesce((SELECT max(extract(epoch from qev.created_at))::text FROM queue_events qev WHERE qev.session_doctor_id = ${sessionDoctorId}::uuid), '0') || '|' ||
+        coalesce((SELECT (now() > qe.consultation_started_at + make_interval(mins => s.duration_minutes + ${OVERRUN_THRESHOLD_MINUTES}))::text
+                  FROM queue_entries qe
+                  JOIN appointments a ON a.id = qe.appointment_id
+                  JOIN services s ON s.id = a.service_id
+                  WHERE qe.session_doctor_id = ${sessionDoctorId}::uuid
+                    AND qe.lane = 'in_consultation'
+                    AND qe.consultation_started_at IS NOT NULL
+                  ORDER BY qe.position ASC LIMIT 1), 'f')
       ) AS sig
     `);
     return (result as unknown as { rows: Array<{ sig: string }> }).rows[0]?.sig ?? "";
@@ -794,6 +832,51 @@ async function queueRows(tx: DbTransaction, tenantId: string, sessionDoctorId: s
   `);
   const rows = (result as unknown as { rows: RawRow[] }).rows;
   return rows.map((row) => mapRow(row, laneToState(row.lane as Lane), Boolean(row.not_arrived)));
+}
+
+// The over-run alert goes to reception + the owner only — never the doctor (she
+// is busy in the room) and not the ops manager (P4.4 #6 / P9).
+function canSeeOverRun(roleKey: string): boolean {
+  return roleKey === "owner" || roleKey === "reception";
+}
+
+/**
+ * P4.4 #6 — over-run detection. When the patient currently in consultation has
+ * been in the room ~30 min past the service's expected duration, raise a
+ * one-time alert. Derived read-only from `consultation_started_at` + the
+ * service duration (no job, no stored state). Returns null when no one is in
+ * consultation, the start time is unknown (e.g. an out-of-band InConsultation
+ * that never went through call-next), or the over-run is under the threshold.
+ */
+async function loadOverRun(tx: DbTransaction, sessionDoctorId: string): Promise<OverRun | null> {
+  const result = await tx.execute(sql`
+    SELECT
+      qe.id AS entry_id,
+      a.ticket_number,
+      floor(EXTRACT(EPOCH FROM (now() - (qe.consultation_started_at + make_interval(mins => s.duration_minutes)))) / 60)::int AS over_minutes,
+      (SELECT count(*)::int FROM queue_entries w
+        WHERE w.session_doctor_id = qe.session_doctor_id AND w.lane IN ('waiting', 'called')) AS waiting_count
+    FROM queue_entries qe
+    JOIN appointments a ON a.id = qe.appointment_id
+    JOIN services s ON s.id = a.service_id
+    WHERE qe.session_doctor_id = ${sessionDoctorId}::uuid
+      AND qe.lane = 'in_consultation'
+      AND qe.consultation_started_at IS NOT NULL
+    ORDER BY qe.position ASC
+    LIMIT 1
+  `);
+  const row = (result as unknown as {
+    rows: Array<{ entry_id: string; ticket_number: number | null; over_minutes: number | null; waiting_count: number }>;
+  }).rows[0];
+  if (!row || row.over_minutes == null || row.over_minutes < OVERRUN_THRESHOLD_MINUTES) {
+    return null;
+  }
+  return {
+    minutes: row.over_minutes,
+    waitingCount: row.waiting_count,
+    ticket: row.ticket_number != null ? String(row.ticket_number) : "—",
+    entryId: row.entry_id,
+  };
 }
 
 async function previewRows(tx: DbTransaction, tenantId: string, doctorId: string, businessDate: string, timezone: string): Promise<QueueRowView[]> {
@@ -959,6 +1042,7 @@ function sessionView(
   sessionDoctor: SessionDoctorRow,
   businessDate: string,
   rows: QueueRowView[],
+  overRun: OverRun | null = null,
 ): QueueView {
   return {
     doctorId,
@@ -969,6 +1053,7 @@ function sessionView(
     startedAt: sessionDoctor.startedAt.toISOString(),
     businessDate,
     rows,
+    overRun,
   };
 }
 
