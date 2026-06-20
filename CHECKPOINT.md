@@ -782,3 +782,54 @@ the API in real mode, reschedule uses real slots, reassign uses real doctors; `S
 phone, "results across all days", Confirmed), detail drawer opens with EGP 200 — **0 NEW console errors**. The
 one React #418 hydration warning is **pre-existing app-wide** (identical on untouched `/today` + `/queue` —
 operator locale/digits SSR-vs-client init; standing debt, out of S1/S2 scope).
+
+## 18. Flow 6 S3 — manual booking (OPR-07B) + operator holds — 2026-06-21
+
+**No migration.** 0019 already seeded `appointment.create` (owner/manager/reception) +
+`hold.create_release` (all four roles), and `appointment_holds` already carries
+`hold_type='operator'` + the `ex_appointment_holds_active_range` EXCLUDE (CONSTANTS §8:
+patient pencil-hold > operator hold). So S3 is pure service + route + frontend.
+
+**Backend** (`src/bookings/service.ts` + `src/routes/v1/operator-bookings.ts`, clinic-scoped, RLS):
+- `POST .../bookings` — **manual booking** (`appointment.create`; doctors→403). The operator
+  mirror of the funnel confirm: `slotIsBookable` + per-person `patientHasOverlap` (422) +
+  anti-hoarding cap (422) + `appointmentRangeConflict`/EXCLUDE so a **confirmed slot is never
+  displaced** (409). Inserts `source='operator_manual'` Confirmed + ticket + price snapshot +
+  state event + patient_appointment_slots + manage token. A parked `hold_id` is consumed. A
+  confirmation (`booking_confirmation`, category service) is sent **only to a VERIFIED number**;
+  a brand-new manual number stays UNVERIFIED (no OTP — patient absent) so nothing messages it
+  (§0 noise law). Audit `booking.manual_create` (B_patient_touch when messaged else A_silent).
+- `POST .../holds` — **operator hold** (`hold.create_release`): 15-min (`OPERATOR_HOLD_MINUTES`),
+  `held_by_user_id`, sweeps stale overlaps, rejects a confirmed-appt overlap (409) and a
+  precedence pre-check returns the right 409 message for a patient pencil ("Slot currently being
+  booked by a patient.") vs another operator ("already held by another operator"); EXCLUDE is the
+  final guard; enqueues the shared `holds.release-expired` job; audit `hold.create`.
+- `DELETE .../holds/{hold_id}` — release; **only an `operator` hold** is releasable here (never a
+  patient pencil); 404 if not found; audit `hold.release`.
+- New `resolveManualBookingPatient` (patients/service.ts): `existing` (by patient id → guardian +
+  already-verified phone, profile touched without clobbering marketing) / `new` (self or dependent
+  on the phone, **brand-new number unverified**). `activeBookingCountForDay` exported from the funnel.
+
+**Tests** `tests/flow6-holds.test.ts` (10): hold create + second-operator 409 + release + re-hold;
+patient-pencil precedence 409; doctor may hold own slot; manual booking doctor→403; new-number not
+messaged (verified_at null, 0 ledger rows); existing-verified → 1 `service` message; per-person
+overlap 422; anti-hoarding 422; never-displace 409. **Full DB suite 147/147** on isolated Neon
+branch `flow6-s3-verify` (`br-silent-moon-asy7tb4r`, **left alive — not auto-deleted**, like S0).
+
+**Deploy:** `railway up` (healthcheck `/ready` passed; no migration). Deployed E2E smoke
+(hold create → 409 dupe → release → re-hold/release → manual booking source=phone, unverified not
+messaged → never-displace 409 → appears in list) passed; smoke + UI-drive data purged from prod
+(0 leftover `f6s3-%` tenants).
+
+**Frontend (operator)** `manual-booking-drawer.tsx` real-mode path behind `operatorDataMode()`
+(mock preserved): real doctors/services/slots (service defaults so the duration-driven slot grid
+renders), find-by-phone patient search (reuses `listBookings` search), real 15-min hold
+(held/released via API, consumed on booking), `POST .../bookings`. The bookings page un-gates the
+Manual booking button in real mode by the **actual session role**; bulk-cancel + M-REQ stay
+mock-only. `client.ts` + `createManualBooking`/`createOperatorHold`/`releaseOperatorHold`.
+**Bug fixed:** tenant id/role were resolved in a render-time `useMemo`, but `loadSession()` is null
+during SSR/first render so it latched null → data effects never fired; moved to a post-hydration
+effect. `tsc`/`eslint`/`next build` clean. **Local real-mode headless drive (vs deployed API)**:
+Manual booking → doctor → real slot (٠١:٣٠) → register new number → reserve → booking **confirmed**;
+**0 new console errors** (the lone React #418 is pre-existing app-wide). Commits: backend `96c4336`,
+operator `de6d7f4`, umbrella `a5eda19`. **Next: S4 schedule & closures (CAT-02) — not started.**
