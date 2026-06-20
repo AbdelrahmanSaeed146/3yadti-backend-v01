@@ -6,10 +6,13 @@ import type { Db } from "../../db/client.js";
 import {
   cancelBooking,
   checkInBooking,
+  createManualBooking,
+  createOperatorHold,
   getBookingDetail,
   getDoctorSlots,
   listBookings,
   reassignBooking,
+  releaseOperatorHold,
   rescheduleBooking,
 } from "../../bookings/service.js";
 
@@ -21,6 +24,47 @@ type OperatorBookingsRouteOptions = {
 const ClinicParamsSchema = z.object({ clinic_id: z.string().uuid() });
 const BookingParamsSchema = ClinicParamsSchema.extend({ booking_id: z.string().uuid() });
 const DoctorParamsSchema = ClinicParamsSchema.extend({ doctor_id: z.string().uuid() });
+const HoldParamsSchema = ClinicParamsSchema.extend({ hold_id: z.string().uuid() });
+
+const ManualPatientSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("existing"), patient_id: z.string().uuid() }),
+  z.object({
+    kind: z.literal("new"),
+    name: z.string().min(1),
+    dob: z.string().optional(),
+    gender: z.string().optional(),
+    dependent: z.boolean().default(false),
+  }),
+]);
+
+const ManualBookingBodySchema = z.object({
+  doctor_id: z.string().uuid(),
+  branch_id: z.string().uuid(),
+  service_id: z.string().uuid(),
+  starts_at: z.string().datetime(),
+  phone: z.string().min(3),
+  patient: ManualPatientSchema,
+  note_to_doctor: z.string().optional(),
+  hold_id: z.string().uuid().optional(),
+});
+
+const OperatorHoldSchema = z.object({
+  id: z.string().uuid(),
+  doctor_id: z.string().uuid(),
+  branch_id: z.string().uuid(),
+  service_id: z.string().uuid().nullable(),
+  starts_at: z.string().datetime(),
+  ends_at: z.string().datetime(),
+  expires_at: z.string().datetime(),
+  hold_type: z.literal("operator"),
+});
+
+const CreateHoldBodySchema = z.object({
+  doctor_id: z.string().uuid(),
+  branch_id: z.string().uuid(),
+  service_id: z.string().uuid(),
+  starts_at: z.string().datetime(),
+});
 
 const BookingStateSchema = z.enum(["confirmed", "awaiting_confirm", "checked_in", "in_consultation", "seen", "no_show", "cancelled"]);
 
@@ -128,6 +172,35 @@ const doctorSlotsRoute = createRoute({
   responses: { 200: { description: "Bookable slots for the doctor on the day (reschedule picker)", content: { "application/json": { schema: z.object({ day: z.string(), slots: z.array(SlotSchema) }) } } } },
 });
 
+const manualBookingRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/bookings",
+  tags: ["operator-bookings"],
+  request: { params: ClinicParamsSchema, body: { content: { "application/json": { schema: ManualBookingBodySchema } } } },
+  responses: {
+    200: {
+      description: "Manual booking created (operator phone-call booking); a confirmation message is sent only to a verified number",
+      content: { "application/json": { schema: z.object({ booking: BookingSchema, patient_touch: PatientTouchSchema }) } },
+    },
+  },
+});
+
+const createHoldRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/holds",
+  tags: ["operator-bookings"],
+  request: { params: ClinicParamsSchema, body: { content: { "application/json": { schema: CreateHoldBodySchema } } } },
+  responses: { 200: { description: "Operator slot hold created (15 min; patient pencil-holds take precedence)", content: { "application/json": { schema: z.object({ hold: OperatorHoldSchema }) } } } },
+});
+
+const releaseHoldRoute = createRoute({
+  method: "delete",
+  path: "/operator/clinics/{clinic_id}/holds/{hold_id}",
+  tags: ["operator-bookings"],
+  request: { params: HoldParamsSchema },
+  responses: { 200: { description: "Operator hold released", content: { "application/json": { schema: z.object({ released: z.boolean() }) } } } },
+});
+
 export function createOperatorBookingsRoute(options: OperatorBookingsRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -187,6 +260,47 @@ export function createOperatorBookingsRoute(options: OperatorBookingsRouteOption
     const params = context.req.valid("param");
     const query = context.req.valid("query");
     const result = await getDoctorSlots(options.db, account.user.id, params.clinic_id, params.doctor_id, { day: query.day, serviceId: query.service_id });
+    return context.json(result);
+  });
+
+  route.openapi(manualBookingRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const patient =
+      body.patient.kind === "existing"
+        ? ({ kind: "existing", patientId: body.patient.patient_id } as const)
+        : ({ kind: "new", name: body.patient.name, dob: body.patient.dob ?? null, gender: body.patient.gender ?? null, dependent: body.patient.dependent } as const);
+    const result = await createManualBooking(options.db, options.env, account.user.id, params.clinic_id, {
+      doctorId: body.doctor_id,
+      branchId: body.branch_id,
+      serviceId: body.service_id,
+      startsAt: body.starts_at,
+      phone: body.phone,
+      patient,
+      noteToDoctor: body.note_to_doctor ?? null,
+      holdId: body.hold_id ?? null,
+    });
+    return context.json(result);
+  });
+
+  route.openapi(createHoldRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const result = await createOperatorHold(options.db, account.user.id, params.clinic_id, {
+      doctorId: body.doctor_id,
+      branchId: body.branch_id,
+      serviceId: body.service_id,
+      startsAt: body.starts_at,
+    });
+    return context.json(result);
+  });
+
+  route.openapi(releaseHoldRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const result = await releaseOperatorHold(options.db, account.user.id, params.clinic_id, params.hold_id);
     return context.json(result);
   });
 

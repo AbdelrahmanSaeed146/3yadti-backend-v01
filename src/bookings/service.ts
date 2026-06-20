@@ -1,10 +1,12 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 
 import { loadAppointment, transitionAppointment, type AppointmentRow } from "../appointments/state.js";
 import { writeAuditLog } from "../audit/service.js";
 import { hasPermission, requirePermission } from "../auth/permissions.js";
 import { resolveEntitlements } from "../billing/entitlements.js";
 import {
+  ANTI_HOARDING_MAX_PER_DAY,
+  activeBookingCountForDay,
   appointmentRangeConflict,
   isSlotConflict,
   loadActiveServiceDuration,
@@ -13,14 +15,26 @@ import {
   slotIsBookable,
 } from "../booking/service.js";
 import { listDoctorSlots } from "../booking/slots.js";
+import { generateOpaqueToken } from "../booking/tokens.js";
+import type { Env } from "../config/env.js";
 import type { Db } from "../db/client.js";
-import { appointmentManageTokens, appointmentStateEvents, appointments, doctors, patientAppointmentSlots, tenants } from "../db/schema.js";
+import {
+  appointmentHolds,
+  appointmentManageTokens,
+  appointmentStateEvents,
+  appointments,
+  branches,
+  doctors,
+  patientAppointmentSlots,
+  tenants,
+} from "../db/schema.js";
 import { type DbTransaction, runWithTenant } from "../db/tenant.js";
 import { getRequestContext } from "../http/middleware/request-context.js";
 import { ApiError } from "../http/errors.js";
 import { queues } from "../jobs/queues.js";
 import { enqueue } from "../jobs/scheduler.js";
 import { recordPatientMessage } from "../notifications/service.js";
+import { patientHasOverlap, resolveManualBookingPatient, type ManualBookingPatientInput } from "../patients/service.js";
 
 /**
  * Flow 6 · S1 — operator Bookings calendar (OPR-07).
@@ -304,6 +318,10 @@ const PERM_CHECK_IN = "queue.manage"; // OPR-08 check-in = the front-desk queue 
 const PERM_CANCEL = "appointment.cancel";
 const PERM_RESCHEDULE = "appointment.reschedule";
 const PERM_REASSIGN = "appointment.reassign";
+const PERM_CREATE = "appointment.create"; // S3 manual booking — owner/manager/reception (doctors never book)
+const PERM_HOLD = "hold.create_release"; // S3 operator hold — owner/manager/reception/doctor
+const OPERATOR_HOLD_MINUTES = 15; // CONSTANTS §3 operator_hold_min
+const MANAGE_TOKEN_DAYS = 30;
 const ACTIVE_STATES = ["Confirmed", "Reminded", "CheckedIn"];
 const CHECK_IN_FROM = ["Confirmed", "Reminded", "AwaitingConfirm"];
 
@@ -641,4 +659,337 @@ async function enqueueWaitlistOffer(tenantId: string, appointment: AppointmentRo
     startsAt: appointment.startsAt.toISOString(),
     endsAt: appointment.endsAt.toISOString(),
   });
+}
+
+/* ============================================================
+   Flow 6 · S3 — manual booking (OPR-07B) + operator holds.
+
+   Manual booking is the operator mirror of the patient funnel,
+   taken on the phone: appointment.create (doctors never book →
+   403). Same confirm-time invariants as self-booking — slot must
+   be bookable, per-person no-overlap, anti-hoarding cap, and a
+   confirmed slot is NEVER displaced (the EXCLUDE constraint is the
+   final guard). A new number stays UNVERIFIED (no OTP — the
+   patient isn't here); a confirmation message is sent only to a
+   VERIFIED number (§0 noise law).
+
+   Operator holds park a free slot for 15 min during phone work
+   (hold.create_release — owner/manager/reception/doctor). A patient
+   pencil-hold always wins (CONSTANTS §8: pencil > operator), and a
+   second operator sees "already held". Holds auto-release via the
+   shared holds.release-expired job.
+   ============================================================ */
+
+export type ManualBookingInput = {
+  doctorId: string;
+  branchId: string;
+  serviceId: string;
+  startsAt: string;
+  phone: string;
+  patient: ManualBookingPatientInput;
+  noteToDoctor?: string | null;
+  holdId?: string | null;
+};
+
+export async function createManualBooking(
+  db: Db,
+  env: Env,
+  userId: string,
+  clinicId: string,
+  input: ManualBookingInput,
+): Promise<{ booking: BookingDto; patient_touch: PatientTouchResult }> {
+  await requirePermission(db, userId, clinicId, PERM_CREATE);
+
+  const startsAt = new Date(input.startsAt);
+  if (Number.isNaN(startsAt.getTime())) {
+    throw new ApiError(422, "validation_error", "Invalid time", [{ field: "starts_at", reason: "invalid" }]);
+  }
+
+  const outcome = await runWithTenant(db, clinicId, async (tx) => {
+    const timezone = await tenantTimezone(tx, clinicId);
+    await assertActiveDoctor(tx, input.doctorId);
+    await assertBranchInTenant(tx, input.branchId);
+    const serviceDurationMinutes = await loadActiveServiceDuration(tx, input.serviceId);
+    const endsAt = new Date(startsAt.getTime() + serviceDurationMinutes * 60_000);
+
+    if (!(await slotIsBookable(tx, { doctorId: input.doctorId, branchId: input.branchId, startsAt, serviceDurationMinutes, timezone }))) {
+      throw new ApiError(422, "validation_error", "That time is not bookable", [{ field: "starts_at", reason: "unavailable" }]);
+    }
+
+    const patient = await resolveManualBookingPatient(tx, clinicId, input.phone, input.patient, "operator_manual");
+
+    // Per-person, cross-clinic no-overlap (one person can't be in two places).
+    if (await patientHasOverlap(tx, patient.patientId, startsAt, endsAt)) {
+      throw new ApiError(422, "validation_error", "This patient already has an appointment at this time.", [{ field: "slot", reason: "person_overlap" }]);
+    }
+
+    // Anti-hoarding: at most N active bookings per account-holder per clinic per day.
+    if (patient.guardianUserId && (await activeBookingCountForDay(tx, patient.guardianUserId, startsAt, timezone)) >= ANTI_HOARDING_MAX_PER_DAY) {
+      throw new ApiError(422, "validation_error", "This patient has reached the booking limit for this clinic today.", [{ field: "booking", reason: "booking_cap_exceeded" }]);
+    }
+
+    // A confirmed appointment overlapping this range always wins — never displaced.
+    if (await appointmentRangeConflict(tx, input.doctorId, input.branchId, startsAt, endsAt)) {
+      throw new ApiError(409, "conflict", "That time was just taken", [{ field: "starts_at", reason: "slot_taken" }]);
+    }
+
+    const ticketNumber = await nextTicketNumber(tx, input.branchId, startsAt, timezone);
+    const priceSnapshotEgp = await resolvePriceEgp(tx, input.doctorId, input.serviceId);
+
+    let appointmentId: string;
+    try {
+      const inserted = await tx
+        .insert(appointments)
+        .values({
+          tenantId: clinicId,
+          branchId: input.branchId,
+          doctorId: input.doctorId,
+          serviceId: input.serviceId,
+          patientId: patient.patientId,
+          guardianUserId: patient.guardianUserId,
+          source: "operator_manual",
+          state: "Confirmed",
+          startsAt,
+          endsAt,
+          ticketNumber,
+          priceSnapshotEgp,
+          noteToDoctor: input.noteToDoctor ?? null,
+        })
+        .returning({ id: appointments.id });
+      appointmentId = inserted[0]!.id;
+    } catch (error) {
+      if (isSlotConflict(error)) {
+        throw new ApiError(409, "conflict", "That time was just taken", [{ field: "starts_at", reason: "slot_taken" }]);
+      }
+      throw error;
+    }
+
+    await tx.insert(appointmentStateEvents).values({
+      tenantId: clinicId,
+      appointmentId,
+      fromState: null,
+      toState: "Confirmed",
+      actorUserId: userId,
+      reason: "operator_manual_booking",
+      metadata: { source: "operator_manual" },
+    });
+    await tx.insert(patientAppointmentSlots).values({ appointmentId, patientId: patient.patientId, startsAt, endsAt, status: "active" });
+
+    const manageToken = generateOpaqueToken(env.JWT_SECRET);
+    await tx.insert(appointmentManageTokens).values({
+      tenantId: clinicId,
+      appointmentId,
+      tokenHash: manageToken.hash,
+      expiresAt: new Date(endsAt.getTime() + MANAGE_TOKEN_DAYS * 24 * 60 * 60_000),
+    });
+
+    // Consume a parked operator hold (the slot was held during the call).
+    if (input.holdId) {
+      await tx
+        .update(appointmentHolds)
+        .set({ releasedAt: new Date() })
+        .where(and(eq(appointmentHolds.id, input.holdId), eq(appointmentHolds.holdType, "operator"), isNull(appointmentHolds.releasedAt)));
+    }
+
+    // Confirmation goes only to a VERIFIED number; a brand-new manual number is
+    // unverified (no OTP now), so nothing messages it — §0 noise law.
+    const entRows = await tx.select({ packageKey: tenants.packageKey }).from(tenants).where(eq(tenants.id, clinicId)).limit(1);
+    const automationEnabled = resolveEntitlements(entRows[0]?.packageKey ?? "free").features.whatsappAutomation;
+    let touch: PatientTouchResult = { messaged: false, credit_cost: 0, automation_enabled: automationEnabled };
+    if (patient.phoneVerified) {
+      const message = await recordPatientMessage(tx, {
+        tenantId: clinicId,
+        appointmentId,
+        patientId: patient.patientId,
+        recipientPhone: patient.recipientPhone,
+        templateKey: "booking_confirmation",
+        category: "service",
+        automationEnabled,
+        payload: { manageToken: manageToken.raw, ticketNumber },
+      });
+      if (message.status === "queued") {
+        await enqueue(queues.notificationsWhatsapp, { tenantId: clinicId, messageId: message.id });
+      }
+      touch = { messaged: message.status === "queued", credit_cost: message.status === "queued" ? 1 : 0, automation_enabled: automationEnabled };
+    }
+
+    await writeAuditLog(tx, {
+      tenantId: clinicId,
+      actorUserId: userId,
+      action: "booking.manual_create",
+      targetType: "appointment",
+      targetId: appointmentId,
+      requestId: currentRequestId(),
+      metadata: {
+        category: touch.messaged ? "B_patient_touch" : "A_silent",
+        source: "operator_manual",
+        patientVerified: patient.phoneVerified,
+        costPreview: { messaged: touch.messaged, creditCost: touch.credit_cost },
+      },
+    });
+
+    return { appointmentId, touch };
+  });
+
+  return { booking: await getBookingDetail(db, userId, clinicId, outcome.appointmentId), patient_touch: outcome.touch };
+}
+
+export type OperatorHoldDto = {
+  id: string;
+  doctor_id: string;
+  branch_id: string;
+  service_id: string | null;
+  starts_at: string;
+  ends_at: string;
+  expires_at: string;
+  hold_type: "operator";
+};
+
+export type CreateOperatorHoldInput = { doctorId: string; branchId: string; serviceId: string; startsAt: string };
+
+export async function createOperatorHold(db: Db, userId: string, clinicId: string, input: CreateOperatorHoldInput): Promise<{ hold: OperatorHoldDto }> {
+  await requirePermission(db, userId, clinicId, PERM_HOLD);
+
+  const startsAt = new Date(input.startsAt);
+  if (Number.isNaN(startsAt.getTime())) {
+    throw new ApiError(422, "validation_error", "Invalid time", [{ field: "starts_at", reason: "invalid" }]);
+  }
+
+  const hold = await runWithTenant(db, clinicId, async (tx) => {
+    const timezone = await tenantTimezone(tx, clinicId);
+    await assertActiveDoctor(tx, input.doctorId);
+    await assertBranchInTenant(tx, input.branchId);
+    const serviceDurationMinutes = await loadActiveServiceDuration(tx, input.serviceId);
+    const endsAt = new Date(startsAt.getTime() + serviceDurationMinutes * 60_000);
+
+    if (!(await slotIsBookable(tx, { doctorId: input.doctorId, branchId: input.branchId, startsAt, serviceDurationMinutes, timezone }))) {
+      throw new ApiError(422, "validation_error", "That time is not bookable", [{ field: "starts_at", reason: "unavailable" }]);
+    }
+
+    // Sweep stale (expired, unreleased) overlapping holds so they don't trip the
+    // active-range EXCLUDE before the sweeper runs.
+    await tx.execute(sql`
+      UPDATE appointment_holds
+      SET released_at = now()
+      WHERE doctor_id = ${input.doctorId}::uuid
+        AND branch_id = ${input.branchId}::uuid
+        AND released_at IS NULL
+        AND expires_at <= now()
+        AND tstzrange(starts_at, ends_at) && tstzrange(${startsAt.toISOString()}::timestamptz, ${endsAt.toISOString()}::timestamptz)
+    `);
+
+    // A confirmed appointment overlapping this range always wins.
+    if (await appointmentRangeConflict(tx, input.doctorId, input.branchId, startsAt, endsAt)) {
+      throw new ApiError(409, "conflict", "That time is already booked.", [{ field: "starts_at", reason: "slot_taken" }]);
+    }
+
+    // Precedence pre-check (CONSTANTS §8): a patient pencil-hold beats an operator
+    // hold; a second operator sees "already held". The EXCLUDE is the final guard.
+    const overlap = await tx.execute(sql`
+      SELECT hold_type FROM appointment_holds
+      WHERE doctor_id = ${input.doctorId}::uuid
+        AND branch_id = ${input.branchId}::uuid
+        AND released_at IS NULL
+        AND expires_at > now()
+        AND tstzrange(starts_at, ends_at) && tstzrange(${startsAt.toISOString()}::timestamptz, ${endsAt.toISOString()}::timestamptz)
+      LIMIT 1
+    `);
+    const overlapType = (overlap as unknown as { rows: Array<{ hold_type: string }> }).rows[0]?.hold_type;
+    if (overlapType === "patient_pencil") {
+      throw new ApiError(409, "conflict", "Slot currently being booked by a patient.", [{ field: "starts_at", reason: "patient_pencil" }]);
+    }
+    if (overlapType === "operator") {
+      throw new ApiError(409, "conflict", "That slot is already held by another operator.", [{ field: "starts_at", reason: "operator_hold" }]);
+    }
+
+    const expiresAt = new Date(Date.now() + OPERATOR_HOLD_MINUTES * 60_000);
+    let holdId: string;
+    try {
+      const inserted = await tx
+        .insert(appointmentHolds)
+        .values({
+          tenantId: clinicId,
+          doctorId: input.doctorId,
+          branchId: input.branchId,
+          serviceId: input.serviceId,
+          heldByUserId: userId,
+          holdType: "operator",
+          startsAt,
+          endsAt,
+          expiresAt,
+        })
+        .returning({ id: appointmentHolds.id });
+      holdId = inserted[0]!.id;
+    } catch (error) {
+      if (isSlotConflict(error)) {
+        throw new ApiError(409, "conflict", "Slot currently being booked by a patient.", [{ field: "starts_at", reason: "slot_held" }]);
+      }
+      throw error;
+    }
+
+    await enqueue(queues.holdsReleaseExpired, { tenantId: clinicId, holdId }, { startAfterSeconds: OPERATOR_HOLD_MINUTES * 60 });
+    await writeAuditLog(tx, {
+      tenantId: clinicId,
+      actorUserId: userId,
+      action: "hold.create",
+      targetType: "appointment_hold",
+      targetId: holdId,
+      requestId: currentRequestId(),
+      metadata: { category: "A_silent", holdType: "operator", doctorId: input.doctorId, startsAt: startsAt.toISOString() },
+    });
+
+    return {
+      id: holdId,
+      doctor_id: input.doctorId,
+      branch_id: input.branchId,
+      service_id: input.serviceId,
+      starts_at: startsAt.toISOString(),
+      ends_at: endsAt.toISOString(),
+      expires_at: expiresAt.toISOString(),
+      hold_type: "operator" as const,
+    };
+  });
+
+  return { hold };
+}
+
+export async function releaseOperatorHold(db: Db, userId: string, clinicId: string, holdId: string): Promise<{ released: boolean }> {
+  await requirePermission(db, userId, clinicId, PERM_HOLD);
+
+  await runWithTenant(db, clinicId, async (tx) => {
+    // Only an OPERATOR hold is releasable here — never reach into a patient pencil-hold.
+    const updated = await tx
+      .update(appointmentHolds)
+      .set({ releasedAt: new Date() })
+      .where(and(eq(appointmentHolds.id, holdId), eq(appointmentHolds.holdType, "operator"), isNull(appointmentHolds.releasedAt)))
+      .returning({ id: appointmentHolds.id });
+    if (updated.length === 0) {
+      throw new ApiError(404, "not_found", "Hold not found");
+    }
+    await writeAuditLog(tx, {
+      tenantId: clinicId,
+      actorUserId: userId,
+      action: "hold.release",
+      targetType: "appointment_hold",
+      targetId: holdId,
+      requestId: currentRequestId(),
+      metadata: { category: "A_silent", holdType: "operator" },
+    });
+  });
+
+  return { released: true };
+}
+
+async function assertActiveDoctor(tx: DbTransaction, doctorId: string) {
+  const rows = await tx.select({ id: doctors.id, status: doctors.status }).from(doctors).where(eq(doctors.id, doctorId)).limit(1);
+  if (!rows[0] || rows[0].status !== "active") {
+    throw new ApiError(404, "not_found", "Doctor not found");
+  }
+}
+
+async function assertBranchInTenant(tx: DbTransaction, branchId: string) {
+  const rows = await tx.select({ id: branches.id }).from(branches).where(and(eq(branches.id, branchId), eq(branches.status, "active"))).limit(1);
+  if (!rows[0]) {
+    throw new ApiError(404, "not_found", "Branch not found");
+  }
 }

@@ -35,7 +35,7 @@ import { generateOpaqueToken, signSessionScopedToken, verifySessionScopedToken }
 const SESSION_TTL_MINUTES = 30;
 const PENCIL_HOLD_MINUTES = 10;
 const MANAGE_TOKEN_DAYS = 30;
-const ANTI_HOARDING_MAX_PER_DAY = 3;
+export const ANTI_HOARDING_MAX_PER_DAY = 3;
 const LEAD_TIME_MINUTES = 30;
 const TERMINAL_SQL = sql`'CancelledByPatient', 'CancelledByClinic', 'NoShow', 'Rescheduled'`;
 
@@ -686,7 +686,7 @@ export async function slotIsBookable(
   return rowsOf(result).length > 0;
 }
 
-async function activeBookingCountForDay(tx: DbTransaction, guardianUserId: string, startsAt: Date, timezone: string) {
+export async function activeBookingCountForDay(tx: DbTransaction, guardianUserId: string, startsAt: Date, timezone: string) {
   const result = await tx.execute(sql`
     SELECT count(*)::int AS n
     FROM appointments a

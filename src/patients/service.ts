@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, lt } from "drizzle-orm";
+import { and, desc, eq, gt, lt, sql } from "drizzle-orm";
 
 import { ensureUserByPhoneInTransaction } from "../auth/service.js";
 import {
@@ -9,6 +9,7 @@ import {
   patientPhones,
   patients,
 } from "../db/schema.js";
+import { ApiError } from "../http/errors.js";
 import type { DbTransaction } from "../db/tenant.js";
 
 /**
@@ -97,6 +98,108 @@ export async function resolveWalkinPatient(
   await recordConsents(tx, tenantId, patientId, false, source);
 
   return { patientId, guardianUserId: guardian.id, recipientPhone: input.phoneE164 };
+}
+
+export type ManualBookingPatientInput =
+  | { kind: "existing"; patientId: string }
+  | { kind: "new"; name: string; dob?: string | null; gender?: string | null; dependent: boolean };
+
+export type ResolvedManualPatient = {
+  patientId: string;
+  guardianUserId: string | null;
+  recipientPhone: string;
+  /** patient_phones.verified_at present — drives the §0 noise law (message only verified numbers). */
+  phoneVerified: boolean;
+};
+
+/**
+ * Manual booking identity (Flow 6 · S3) — the operator mirror of the patient
+ * funnel taken over the phone. Two shapes:
+ *   - existing : the operator searched a phone and picked a known patient; we
+ *     resolve their guardian + already-verified primary phone, and just touch
+ *     the clinic profile (never clobbering their marketing opt-in).
+ *   - new      : an unknown number → register a self patient or a dependent on
+ *     it, but leave a BRAND-NEW number UNVERIFIED (the patient isn't here, so no
+ *     OTP now — §0 noise law: nothing messages it until they verify later).
+ *     onConflictDoNothing preserves a number a prior real booking already verified.
+ */
+export async function resolveManualBookingPatient(
+  tx: DbTransaction,
+  tenantId: string,
+  phoneE164: string,
+  input: ManualBookingPatientInput,
+  source: string,
+): Promise<ResolvedManualPatient> {
+  if (input.kind === "existing") {
+    const rows = await tx
+      .select({ id: patients.id, primaryUserId: patients.primaryUserId })
+      .from(patients)
+      .where(eq(patients.id, input.patientId))
+      .limit(1);
+    const patient = rows[0];
+    if (!patient) {
+      throw new ApiError(404, "not_found", "Patient not found");
+    }
+
+    let guardianUserId = patient.primaryUserId ?? null;
+    if (!guardianUserId) {
+      const dep = await tx
+        .select({ guardianUserId: dependents.guardianUserId })
+        .from(dependents)
+        .where(eq(dependents.patientId, input.patientId))
+        .orderBy(desc(dependents.createdAt))
+        .limit(1);
+      guardianUserId = dep[0]?.guardianUserId ?? null;
+    }
+
+    await ensureClinicProfileSeen(tx, tenantId, input.patientId);
+    await recordConsents(tx, tenantId, input.patientId, false, source);
+
+    const phone = await primaryPatientPhone(tx, input.patientId);
+    return {
+      patientId: input.patientId,
+      guardianUserId,
+      recipientPhone: phone?.phoneE164 ?? phoneE164,
+      phoneVerified: phone ? phone.verified : false,
+    };
+  }
+
+  // new — register on this phone; a brand-new number stays unverified.
+  const guardian = await ensureUserByPhoneInTransaction(tx, phoneE164, input.name || phoneE164);
+  const patientId = input.dependent
+    ? await createDependentPatient(tx, guardian.id, { name: input.name, dob: input.dob ?? null, gender: input.gender ?? null })
+    : await ensureSelfPatient(tx, guardian.id, { name: input.name, dob: input.dob ?? null, gender: input.gender ?? null });
+
+  await tx.insert(patientPhones).values({ patientId, phoneE164, verifiedAt: null }).onConflictDoNothing();
+  await ensureClinicProfileSeen(tx, tenantId, patientId);
+  await recordConsents(tx, tenantId, patientId, false, source);
+
+  const phone = await primaryPatientPhone(tx, patientId);
+  return {
+    patientId,
+    guardianUserId: guardian.id,
+    recipientPhone: phoneE164,
+    phoneVerified: phone ? phone.verified : false,
+  };
+}
+
+async function primaryPatientPhone(tx: DbTransaction, patientId: string): Promise<{ phoneE164: string; verified: boolean } | null> {
+  const result = await tx.execute(
+    sql`SELECT phone_e164, verified_at FROM patient_phones WHERE patient_id = ${patientId}::uuid ORDER BY is_primary DESC, created_at ASC LIMIT 1`,
+  );
+  const row = (result as unknown as { rows: Array<{ phone_e164: string; verified_at: string | null }> }).rows[0];
+  return row ? { phoneE164: row.phone_e164, verified: row.verified_at != null } : null;
+}
+
+/** Touch the per-clinic profile without clobbering an existing marketing opt-in. */
+async function ensureClinicProfileSeen(tx: DbTransaction, tenantId: string, patientId: string) {
+  await tx
+    .insert(patientClinicProfiles)
+    .values({ tenantId, patientId, marketingOptIn: false, lastSeenAt: new Date() })
+    .onConflictDoUpdate({
+      target: [patientClinicProfiles.tenantId, patientClinicProfiles.patientId],
+      set: { lastSeenAt: new Date(), updatedAt: new Date() },
+    });
 }
 
 async function ensureSelfPatient(
