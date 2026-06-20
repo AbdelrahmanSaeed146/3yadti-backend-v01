@@ -1,9 +1,22 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { streamSSE } from "hono/streaming";
 
 import { authenticatedAccount } from "../../auth/service.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
-import { addWalkin, callNext, getDoctorQueue, markNoShow, markSeen, reorderQueue, setNotArrived, type QueueView } from "../../queue/service.js";
+import {
+  addDelayBroadcast,
+  addWalkin,
+  authorizeQueueStream,
+  callNext,
+  getDoctorQueue,
+  markNoShow,
+  markSeen,
+  queueSignature,
+  reorderQueue,
+  setNotArrived,
+  type QueueView,
+} from "../../queue/service.js";
 
 type OperatorQueueRouteOptions = {
   db: Db;
@@ -107,6 +120,28 @@ const notArrivedRoute = createRoute({
   responses: { 200: { description: "Not-arrived flag set (keeps the patient's place); the refreshed queue", content: { "application/json": { schema: QueueResponseSchema } } } },
 });
 
+const DelaySchema = z.object({ delay_minutes: z.number().int().min(1).max(240) });
+const DelayResultSchema = z.object({
+  delay_minutes: z.number(),
+  affected_count: z.number(),
+  messaged_count: z.number(),
+  automation_enabled: z.boolean(),
+  recipients: z.array(z.object({ name: z.string(), phone: z.string(), notified: z.boolean() })),
+});
+
+const delayBroadcastRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/sessions/{session_id}/delay-broadcast",
+  tags: ["operator-queue"],
+  request: { params: SessionQueueParamsSchema, body: { content: { "application/json": { schema: DelaySchema } } } },
+  responses: { 200: { description: "Delay broadcast sent to waiting patients (verified phones; Free returns a call-them list)", content: { "application/json": { schema: DelayResultSchema } } } },
+});
+
+// SSE poll cadence + a per-connection lifetime cap so the client periodically
+// reconnects (and re-authenticates) rather than holding a socket forever.
+const STREAM_POLL_MS = 4000;
+const STREAM_MAX_TICKS = 150; // ~10 minutes at 4s
+
 export function createOperatorQueueRoute(options: OperatorQueueRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -166,6 +201,49 @@ export function createOperatorQueueRoute(options: OperatorQueueRouteOptions) {
     const payload = context.req.valid("json");
     const queue = await setNotArrived(options.db, account.user.id, params.clinic_id, params.entry_id, payload.not_arrived);
     return context.json({ queue: queueResponse(queue) });
+  });
+
+  route.openapi(delayBroadcastRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const result = await addDelayBroadcast(options.db, account.user.id, params.clinic_id, params.session_id, payload.delay_minutes);
+    return context.json({
+      delay_minutes: result.delayMinutes,
+      affected_count: result.affectedCount,
+      messaged_count: result.messagedCount,
+      automation_enabled: result.automationEnabled,
+      recipients: result.recipients,
+    });
+  });
+
+  // Live queue change stream (SSE). Registered as a plain GET (not an OpenAPI
+  // JSON route) because it is a long-lived text/event-stream. The client uses a
+  // fetch-reader with the Authorization header (so no token-in-URL) and falls
+  // back to 60s polling on error. Each `change` carries the new signature; the
+  // client refetches the board through the normal queue endpoint.
+  route.get("/operator/clinics/:clinic_id/sessions/:session_id/queue/events", async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const clinicId = context.req.param("clinic_id");
+    const sessionId = context.req.param("session_id");
+    const ctx = await authorizeQueueStream(options.db, account.user.id, clinicId, sessionId);
+
+    return streamSSE(context, async (stream) => {
+      await stream.writeSSE({ event: "ready", data: "ok" });
+      let last = "";
+      let ticks = 0;
+      while (!stream.aborted && ticks < STREAM_MAX_TICKS) {
+        const sig = await queueSignature(options.db, clinicId, sessionId, ctx.doctorId, ctx.timezone, ctx.businessDate);
+        if (sig !== last) {
+          last = sig;
+          await stream.writeSSE({ event: "change", data: sig });
+        } else {
+          await stream.writeSSE({ event: "ping", data: "1" });
+        }
+        ticks += 1;
+        await stream.sleep(STREAM_POLL_MS);
+      }
+    });
   });
 
   return route;

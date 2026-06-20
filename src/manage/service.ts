@@ -25,6 +25,7 @@ import {
   slotIsBookable,
 } from "../booking/service.js";
 import { listDoctorSlots } from "../booking/slots.js";
+import { loadQueueSignals } from "../queue/signals.js";
 import { transitionAppointment } from "../appointments/state.js";
 import { hashOpaqueToken } from "../booking/tokens.js";
 import type { Env } from "../config/env.js";
@@ -57,6 +58,10 @@ export async function getManageView(db: Db, env: Env, rawToken: string) {
     const cutoffOk = appointment.startsAt.getTime() - Date.now() >= CANCEL_CUTOFF_MINUTES * 60_000;
     const isActive = ACTIVE_STATES.includes(appointment.state);
 
+    // Flow 5 live queue: two honest numbers + the "running ~N min late" badge,
+    // derived from the doctor's open session today (null until Start Clinic).
+    const signals = await loadQueueSignals(tx, tenantId, appointment.doctorId, tenant.timezone);
+
     return {
       appointment_id: appointment.id,
       state: appointment.state,
@@ -73,8 +78,10 @@ export async function getManageView(db: Db, env: Env, rawToken: string) {
       can_reschedule: isActive && cutoffOk,
       cutoff_minutes: CANCEL_CUTOFF_MINUTES,
       whatsapp_automation: entitlements.features.whatsappAutomation,
-      // Queue / now-serving belong to Flow 5 (clinic session). Null here until then.
-      now_serving: null as number | null,
+      in_session: signals.inSession,
+      now_serving: signals.nowServing,
+      delay_minutes: signals.delayMinutes,
+      with_doctor: appointment.state === "InConsultation",
       manage_token: rawToken,
     };
   });

@@ -4,12 +4,16 @@ import { transitionAppointment } from "../appointments/state.js";
 import { writeAuditLog } from "../audit/service.js";
 import { normalizePhoneToE164 } from "../auth/phone.js";
 import { hasPermission, requirePermission } from "../auth/permissions.js";
+import { resolveEntitlements } from "../billing/entitlements.js";
 import { isSlotConflict, nextTicketNumber, resolvePriceEgp } from "../booking/service.js";
 import type { Db } from "../db/client.js";
 import { appointments, appointmentStateEvents, clinicSessions, queueEntries, queueEvents, services, sessionDoctors, walkinVerificationEvents } from "../db/schema.js";
 import { type DbTransaction, runWithTenant } from "../db/tenant.js";
 import { getRequestContext } from "../http/middleware/request-context.js";
 import { ApiError } from "../http/errors.js";
+import { enqueue } from "../jobs/scheduler.js";
+import { queues } from "../jobs/queues.js";
+import { recordPatientMessage } from "../notifications/service.js";
 import { resolveWalkinPatient } from "../patients/service.js";
 import {
   assertDoctorOwnership,
@@ -44,6 +48,7 @@ const PERM_NO_SHOW = "appointment.mark_no_show";
 const PERM_MANAGE = "queue.manage";
 const PERM_WALKIN_ADD = "walkin.add";
 const PERM_WALKIN_SKIP_OTP = "walkin.skip_otp";
+const PERM_DELAY = "delay.broadcast";
 
 export type WalkinPlacement = "end" | "gap" | "pick";
 
@@ -486,6 +491,188 @@ async function sessionBranchId(tx: DbTransaction, clinicSessionId: string): Prom
     throw new ApiError(404, "not_found", "Branch not found");
   }
   return branchId;
+}
+
+// ---------------------------------------------------------------- delay broadcast
+
+export interface DelayRecipient {
+  name: string;
+  phone: string;
+  /** True only when an automated WhatsApp message was actually queued for this
+   *  patient (verified phone + the clinic's tier sends automation). Otherwise
+   *  the operator must call them — Free tier, or an unverified walk-in number. */
+  notified: boolean;
+}
+
+export interface DelayBroadcastResult {
+  delayMinutes: number;
+  /** Waiting + called patients with a phone (the queue impact). */
+  affectedCount: number;
+  /** Automated messages actually queued (verified phone + paid tier). */
+  messagedCount: number;
+  automationEnabled: boolean;
+  recipients: DelayRecipient[];
+}
+
+/**
+ * Flow 5 · S4 — the doctor's ONE money power (P4.7): broadcast "the doctor is
+ * running ~N min late" to her own queue. Every WAITING/CALLED patient with a
+ * VERIFIED phone gets one patient-touch message (the §0 noise law: a skip-OTP
+ * walk-in's unverified number is NEVER auto-messaged); on Free the tier can't
+ * auto-send, so those patients come back as a "call them" list. The broadcast is
+ * recorded as an append-only `delay_broadcast` queue_event whose `delay_minutes`
+ * is the session's live delay — the patient manage-link/arrival pages read it as
+ * the "running ~N min late" badge (no separate column needed). RBAC: owner /
+ * manager / reception / doctor-own (delay.broadcast).
+ */
+export async function addDelayBroadcast(
+  db: Db,
+  userId: string,
+  clinicId: string,
+  sessionDoctorId: string,
+  delayMinutes: number,
+): Promise<DelayBroadcastResult> {
+  const { roleKey } = await requirePermission(db, userId, clinicId, PERM_DELAY);
+  if (!Number.isInteger(delayMinutes) || delayMinutes < 1 || delayMinutes > 240) {
+    throw new ApiError(422, "validation_error", "Enter a delay between 1 and 240 minutes.", [{ field: "delay_minutes", reason: "out_of_range" }]);
+  }
+
+  return runWithTenant(db, clinicId, async (tx) => {
+    const { meta, businessDate, sessionDoctor } = await loadOpenQueueContext(tx, clinicId, sessionDoctorId, roleKey, userId);
+    await syncQueue(tx, clinicId, sessionDoctor, meta.timezone, businessDate);
+
+    const entitlements = resolveEntitlements(meta.packageKey);
+    const automationEnabled = entitlements.features.whatsappAutomation;
+
+    // Waiting + called patients (still expecting to be seen). The chosen phone is
+    // the patient's primary; a phone is only AUTO-messaged when verified.
+    const result = await tx.execute(sql`
+      SELECT
+        qe.appointment_id,
+        a.patient_id,
+        p.display_name AS name,
+        pp.phone_e164 AS phone,
+        (pp.verified_at IS NOT NULL) AS verified
+      FROM queue_entries qe
+      JOIN appointments a ON a.id = qe.appointment_id
+      JOIN patients p ON p.id = a.patient_id
+      LEFT JOIN LATERAL (
+        SELECT phone_e164, verified_at FROM patient_phones
+        WHERE patient_id = a.patient_id ORDER BY is_primary DESC, verified_at DESC NULLS LAST LIMIT 1
+      ) pp ON true
+      WHERE qe.session_doctor_id = ${sessionDoctor.id}::uuid
+        AND qe.lane IN ('waiting', 'called')
+      ORDER BY qe.position ASC
+    `);
+    const rows = (result as unknown as {
+      rows: Array<{ appointment_id: string; patient_id: string; name: string | null; phone: string | null; verified: boolean }>;
+    }).rows;
+
+    const recipients: DelayRecipient[] = [];
+    let messagedCount = 0;
+    for (const row of rows) {
+      if (!row.phone) {
+        continue;
+      }
+      // §0 noise law: never auto-message an unverified number. A verified number
+      // still only SENDS on a paid tier (recordPatientMessage marks it 'skipped'
+      // on Free); we enqueue only the rows that actually queued.
+      if (row.verified) {
+        const message = await recordPatientMessage(tx, {
+          tenantId: clinicId,
+          appointmentId: row.appointment_id,
+          patientId: row.patient_id,
+          recipientPhone: row.phone,
+          templateKey: "appointment_delayed",
+          category: "patient_touch",
+          automationEnabled,
+          payload: { delayMinutes, appointmentId: row.appointment_id },
+        });
+        if (message.status === "queued") {
+          await enqueue(queues.notificationsWhatsapp, { tenantId: clinicId, messageId: message.id });
+          messagedCount += 1;
+        }
+      }
+      recipients.push({ name: row.name ?? "—", phone: row.phone, notified: row.verified && automationEnabled });
+    }
+
+    await writeQueueEvent(tx, clinicId, sessionDoctor.id, null, "delay_broadcast", null, null, userId, {
+      delay_minutes: delayMinutes,
+      affected_count: recipients.length,
+      messaged_count: messagedCount,
+    });
+    await writeAuditLog(tx, {
+      tenantId: clinicId,
+      actorUserId: userId,
+      action: "delay.broadcast",
+      targetType: "session_doctor",
+      targetId: sessionDoctor.id,
+      requestId: getRequestContext()?.requestId ?? "system",
+      metadata: { delayMinutes, affectedCount: recipients.length, messagedCount, doctorId: sessionDoctor.doctorId },
+    });
+    await bumpActivity(tx, sessionDoctor.id);
+
+    return { delayMinutes, affectedCount: recipients.length, messagedCount, automationEnabled, recipients };
+  });
+}
+
+// ---------------------------------------------------------------- live stream (SSE)
+
+/**
+ * Flow 5 · S5 — authorize an operator to observe a queue's change stream.
+ * Same RBAC as the board read (appointment.view + doctor-own); returns the bits
+ * the cheap signature poll needs. Does NOT require the session to be open — a
+ * client can keep watching through a close (the signature flips and the client
+ * refetches the closed board).
+ */
+export async function authorizeQueueStream(
+  db: Db,
+  userId: string,
+  clinicId: string,
+  sessionDoctorId: string,
+): Promise<{ doctorId: string; timezone: string; businessDate: string }> {
+  const { roleKey } = await requirePermission(db, userId, clinicId, PERM_VIEW);
+  return runWithTenant(db, clinicId, async (tx) => {
+    const meta = await tenantMeta(tx, clinicId);
+    const businessDate = await currentBusinessDate(tx, meta.timezone);
+    const sessionDoctor = await loadSessionDoctor(tx, sessionDoctorId);
+    const doctor = await loadDoctorRow(tx, sessionDoctor.doctorId, { requireActive: false });
+    assertDoctorOwnership(roleKey, userId, doctor);
+    return { doctorId: sessionDoctor.doctorId, timezone: meta.timezone, businessDate };
+  });
+}
+
+/**
+ * A cheap, read-only fingerprint of everything that should make a watching
+ * operator refetch the board: the session row, the queue entries (count +
+ * latest touch), today's canonical appointment set+states for the doctor (so an
+ * out-of-band Flow-4 door check-in shows up even before the projection syncs),
+ * and the latest queue event (call-next / delay broadcast / close …). The SSE
+ * handler emits a `change` only when this string differs.
+ */
+export async function queueSignature(
+  db: Db,
+  clinicId: string,
+  sessionDoctorId: string,
+  doctorId: string,
+  timezone: string,
+  businessDate: string,
+): Promise<string> {
+  return runWithTenant(db, clinicId, async (tx) => {
+    const result = await tx.execute(sql`
+      SELECT md5(
+        coalesce((SELECT sd.status || ':' || extract(epoch from sd.updated_at)::text FROM session_doctors sd WHERE sd.id = ${sessionDoctorId}::uuid), '') || '|' ||
+        coalesce((SELECT count(*)::text || ':' || coalesce(max(extract(epoch from qe.updated_at))::text, '0') FROM queue_entries qe WHERE qe.session_doctor_id = ${sessionDoctorId}::uuid), '') || '|' ||
+        coalesce((SELECT string_agg(a.id::text || a.state, ',' ORDER BY a.id)
+                  FROM appointments a
+                  WHERE a.tenant_id = ${clinicId}::uuid AND a.doctor_id = ${doctorId}::uuid
+                    AND (a.starts_at AT TIME ZONE ${timezone})::date = ${businessDate}::date
+                    AND a.state IN (${sql.raw(IN_PLAY_STATES)})), '') || '|' ||
+        coalesce((SELECT max(extract(epoch from qev.created_at))::text FROM queue_events qev WHERE qev.session_doctor_id = ${sessionDoctorId}::uuid), '0')
+      ) AS sig
+    `);
+    return (result as unknown as { rows: Array<{ sig: string }> }).rows[0]?.sig ?? "";
+  });
 }
 
 // ---------------------------------------------------------------- projection

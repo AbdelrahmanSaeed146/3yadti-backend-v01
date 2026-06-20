@@ -5,6 +5,7 @@ import { transitionAppointment } from "../appointments/state.js";
 import { type DbTransaction, runWithTenant } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
 import { hashOpaqueToken } from "../booking/tokens.js";
+import { loadQueueSignals } from "../queue/signals.js";
 import { listedTenantIdBySlug } from "../public-discovery/service.js";
 import { tenants } from "../db/schema.js";
 import { eq } from "drizzle-orm";
@@ -30,6 +31,9 @@ export async function getArrival(db: Db, _env: Env, clinicSlug: string, phoneRaw
   return runWithTenant(db, tenantId, async (tx) => {
     const tenant = await tenantRow(tx, tenantId);
     const appointment = phone ? await todaysAppointment(tx, phone, tenant.timezone) : null;
+    // Flow 5 live queue: the now-serving ticket + delay badge from the doctor's
+    // open session today (null when no session / no booking on this number).
+    const signals = appointment ? await loadQueueSignals(tx, tenantId, appointment.doctorId, tenant.timezone) : null;
 
     return {
       clinic: { slug: tenant.slug, name: tenant.displayName },
@@ -46,7 +50,8 @@ export async function getArrival(db: Db, _env: Env, clinicSlug: string, phoneRaw
             starts_at: appointment.startsAt.toISOString(),
           }
         : null,
-      now_serving: null as number | null,
+      now_serving: signals?.nowServing ?? null,
+      delay_minutes: signals?.delayMinutes ?? null,
     };
   });
 }
@@ -107,18 +112,18 @@ async function tenantRow(tx: DbTransaction, tenantId: string) {
 
 async function todaysAppointment(tx: DbTransaction, phone: string, timezone: string) {
   const result = await tx.execute(sql`
-    SELECT a.id, a.ticket_number, a.state, a.starts_at
+    SELECT a.id, a.doctor_id, a.ticket_number, a.state, a.starts_at
     FROM appointments a
     JOIN patient_phones pp ON pp.patient_id = a.patient_id
     WHERE pp.phone_e164 = ${phone}
-      AND a.state IN ('Confirmed', 'CheckedIn')
+      AND a.state IN ('Confirmed', 'CheckedIn', 'InConsultation')
       AND (a.starts_at AT TIME ZONE ${timezone})::date = (now() AT TIME ZONE ${timezone})::date
     ORDER BY a.starts_at ASC
     LIMIT 1
   `);
-  const row = (result as unknown as { rows: Array<{ id: string; ticket_number: number | null; state: string; starts_at: string }> }).rows[0];
+  const row = (result as unknown as { rows: Array<{ id: string; doctor_id: string; ticket_number: number | null; state: string; starts_at: string }> }).rows[0];
   if (!row) {
     return null;
   }
-  return { id: row.id, ticketNumber: row.ticket_number, state: row.state, startsAt: new Date(row.starts_at) };
+  return { id: row.id, doctorId: row.doctor_id, ticketNumber: row.ticket_number, state: row.state, startsAt: new Date(row.starts_at) };
 }

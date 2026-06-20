@@ -33,7 +33,10 @@ const ManageViewSchema = z.object({
   can_reschedule: z.boolean(),
   cutoff_minutes: z.number(),
   whatsapp_automation: z.boolean(),
+  in_session: z.boolean(),
   now_serving: z.number().nullable(),
+  delay_minutes: z.number().nullable(),
+  with_doctor: z.boolean(),
   manage_token: z.string(),
 });
 

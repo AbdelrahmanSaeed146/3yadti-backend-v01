@@ -133,6 +133,8 @@ function renderBody(templateKey: string) {
       return "Your appointment was cancelled. You can book again any time.";
     case "appointment_rescheduled":
       return "Your appointment was moved. Tap your manage link for the new time.";
+    case "appointment_delayed":
+      return "Your doctor is running late. Tap your manage link for the latest estimate.";
     case "review_thanks":
       return "Thanks for reviewing your visit.";
     case "waitlist_offer":
