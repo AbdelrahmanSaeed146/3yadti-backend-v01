@@ -48,6 +48,7 @@ describe("plan entitlements catalog", () => {
       package_key: "pro",
       display_name: "Pro",
       monthly_price_egp: 999,
+      monthly_credits: 2500,
       features: { online_booking: true, otp: true, whatsapp_automation: true, waitlist: true, reports: true, multi_branch: false },
       limits: { max_doctors: 10, max_branches: 1 },
     });

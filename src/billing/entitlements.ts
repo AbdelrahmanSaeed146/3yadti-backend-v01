@@ -28,6 +28,8 @@ export type Entitlements = {
   packageKey: PackageKey;
   displayName: string;
   monthlyPriceEgp: number;
+  /** Monthly WhatsApp credit allowance (BRD §12.1): Free 0 / Starter 600 / Pro 2500 / Premium 8000. */
+  monthlyCredits: number;
   features: {
     /** Online self-booking — free forever, every tier (BRD §8 law 3). */
     onlineBooking: boolean;
@@ -55,6 +57,7 @@ const CATALOG: Record<PackageKey, Entitlements> = {
     packageKey: "free",
     displayName: "Free",
     monthlyPriceEgp: 0,
+    monthlyCredits: 0,
     features: { onlineBooking: true, otp: true, whatsappAutomation: false, waitlist: false, reports: false, multiBranch: false },
     limits: { maxDoctors: 1, maxBranches: 1 },
   },
@@ -62,6 +65,7 @@ const CATALOG: Record<PackageKey, Entitlements> = {
     packageKey: "starter",
     displayName: "Starter",
     monthlyPriceEgp: 499,
+    monthlyCredits: 600,
     features: { onlineBooking: true, otp: true, whatsappAutomation: true, waitlist: false, reports: false, multiBranch: false },
     limits: { maxDoctors: 1, maxBranches: 1 },
   },
@@ -69,6 +73,7 @@ const CATALOG: Record<PackageKey, Entitlements> = {
     packageKey: "pro",
     displayName: "Pro",
     monthlyPriceEgp: 999,
+    monthlyCredits: 2500,
     features: { onlineBooking: true, otp: true, whatsappAutomation: true, waitlist: true, reports: true, multiBranch: false },
     limits: { maxDoctors: 10, maxBranches: 1 },
   },
@@ -76,6 +81,7 @@ const CATALOG: Record<PackageKey, Entitlements> = {
     packageKey: "premium",
     displayName: "Premium",
     monthlyPriceEgp: 1999,
+    monthlyCredits: 8000,
     features: { onlineBooking: true, otp: true, whatsappAutomation: true, waitlist: true, reports: true, multiBranch: true },
     limits: { maxDoctors: 25, maxBranches: 5 },
   },
@@ -98,6 +104,7 @@ export function entitlementsResponse(packageKey: string | null | undefined) {
     package_key: entitlements.packageKey,
     display_name: entitlements.displayName,
     monthly_price_egp: entitlements.monthlyPriceEgp,
+    monthly_credits: entitlements.monthlyCredits,
     features: {
       online_booking: entitlements.features.onlineBooking,
       otp: entitlements.features.otp,
@@ -178,6 +185,7 @@ export const EntitlementsSchema = z.object({
   package_key: PackageKeySchema,
   display_name: z.string(),
   monthly_price_egp: z.number(),
+  monthly_credits: z.number(),
   features: z.object({
     online_booking: z.boolean(),
     otp: z.boolean(),

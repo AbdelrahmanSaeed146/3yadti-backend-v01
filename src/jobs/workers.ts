@@ -1,6 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type PgBoss from "pg-boss";
 
+import { debitForSend } from "../billing/credits.js";
 import type { Env } from "../config/env.js";
 import type { Db } from "../db/client.js";
 import { appointmentHolds, notificationMessages, whatsappLedger } from "../db/schema.js";
@@ -120,6 +121,14 @@ async function simulateSend(db: Db, tenantId: string, messageId: string) {
       .update(notificationMessages)
       .set({ status: "sent", sentAt: new Date() })
       .where(eq(notificationMessages.id, message.id));
+
+    // Flow 9: a paid (weight > 0) send debits the clinic's credit wallet. OTP
+    // (weight 0) is free and never debits. Delivery is still simulated; only the
+    // credit accounting is real. Floor enforcement (blocking past the −25%
+    // overdraft floor) is deferred to the real-send hardening pass.
+    if (message.creditCost > 0) {
+      await debitForSend(tx, tenantId, { messageId: message.id, cost: message.creditCost });
+    }
   });
 }
 

@@ -1421,3 +1421,73 @@ export const notificationMessagesRelations = relations(notificationMessages, ({ 
     references: [appointments.id],
   }),
 }));
+
+// --- Flow 9 billing / credits (tenant RLS; migration 0026) ---
+//
+// `tenants.package_key` stays the denormalized active tier the entitlements
+// resolver reads; `subscriptions` carries the lifecycle state around it
+// (period window, auto-pay, grace, scheduled downgrade, cancel). Credit
+// accounting is a live `credit_accounts.balance_credits` mirrored by an
+// append-only `credit_ledger`. Real card charging + real sends stay simulated
+// (pre-prod hardening); the accounting itself is real.
+
+export const subscriptions = pgTable(
+  "subscriptions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    packageKey: text("package_key").notNull().default("free"),
+    status: text("status").notNull().default("active"), // active | grace | canceled | past_due
+    periodStartAt: timestamp("period_start_at", { withTimezone: true }).notNull().defaultNow(),
+    periodEndAt: timestamp("period_end_at", { withTimezone: true }).notNull(),
+    autoPay: boolean("auto_pay").notNull().default(true),
+    graceExpiresAt: timestamp("grace_expires_at", { withTimezone: true }),
+    scheduledDowngradeTo: text("scheduled_downgrade_to"),
+    canceledAt: timestamp("canceled_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantUnique: uniqueIndex("uq_subscriptions_tenant").on(table.tenantId),
+  }),
+);
+
+export const creditAccounts = pgTable(
+  "credit_accounts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    balanceCredits: integer("balance_credits").notNull().default(0),
+    monthlyAllowance: integer("monthly_allowance").notNull().default(0),
+    floorCredits: integer("floor_credits").notNull().default(0), // −25% overdraft floor (≤ 0)
+    periodAnchor: timestamp("period_anchor", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantUnique: uniqueIndex("uq_credit_accounts_tenant").on(table.tenantId),
+  }),
+);
+
+export const creditLedger = pgTable(
+  "credit_ledger",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    delta: integer("delta").notNull(), // + grant/reset/recharge, − send debit
+    balanceAfter: integer("balance_after").notNull(),
+    reason: text("reason").notNull(), // grant | monthly_reset | send_debit | upgrade_grant | recharge | adjustment
+    notificationMessageId: uuid("notification_message_id").references(() => notificationMessages.id, { onDelete: "set null" }),
+    metadata: jsonb("metadata").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantCreatedIdx: index("idx_credit_ledger_tenant_created").on(table.tenantId, table.createdAt),
+  }),
+);
