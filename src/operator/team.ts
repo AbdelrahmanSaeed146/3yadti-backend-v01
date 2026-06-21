@@ -308,6 +308,66 @@ export async function removeMember(db: Db, userId: string, clinicId: string, mem
   });
 }
 
+export type LeaveResult = { status: "left" } | { status: "needs_owner_resolution"; futureBookings: number };
+
+/** SET-05 leave-clinic — the member removes THEIR OWN membership. The owner
+ *  can't leave (transfer ownership first). A doctor with future bookings is
+ *  blocked: per the M-LEAVE-DR law the OWNER resolves those first (the leaver
+ *  has no money power to cancel/reassign them). Runs in the caller's user
+ *  context (you can only leave your own membership). */
+export async function leaveClinic(db: Db, userId: string, clinicId: string): Promise<LeaveResult> {
+  return runWithUser(db, userId, async (tx) => {
+    const rows = await tx
+      .select({ id: clinicMemberships.id, roleKey: clinicMemberships.roleKey, status: clinicMemberships.status })
+      .from(clinicMemberships)
+      .where(and(eq(clinicMemberships.tenantId, clinicId), eq(clinicMemberships.userId, userId), eq(clinicMemberships.status, "active")))
+      .limit(1);
+    const membership = rows[0];
+    // The user-context policy only exposes your own memberships → a clinic you
+    // don't belong to reads as not-found (never confirm another tenant).
+    if (!membership) {
+      throw new ApiError(404, "not_found", "Clinic not found");
+    }
+    if (membership.roleKey === "owner") {
+      throw new ApiError(403, "forbidden", "The owner can't leave — transfer ownership first.");
+    }
+
+    // Tenant context (permissive/OR'd policies) so the tenant-scoped reads, the
+    // membership UPDATE, and the audit row all satisfy RLS in this one tx.
+    await tx.execute(sql`select set_config('app.tenant_id', ${clinicId}, true)`);
+
+    const doctorRow = await tx
+      .select({ id: doctors.id })
+      .from(doctors)
+      .where(and(eq(doctors.userId, userId), eq(doctors.tenantId, clinicId)))
+      .limit(1);
+    const doctorId = doctorRow[0]?.id ?? null;
+    if (doctorId) {
+      const future = await tx
+        .select({ id: appointments.id })
+        .from(appointments)
+        .where(and(eq(appointments.doctorId, doctorId), notInArray(appointments.state, DEAD_STATES), gte(appointments.startsAt, sql`now()`)));
+      if (future.length > 0) {
+        // PREVENT — the owner must resolve these (M-LEAVE-DR) before you can go.
+        return { status: "needs_owner_resolution", futureBookings: future.length };
+      }
+    }
+
+    await tx.update(clinicMemberships).set({ status: "disabled", updatedAt: new Date() }).where(eq(clinicMemberships.id, membership.id));
+    await writeAuditLog(tx, {
+      tenantId: clinicId,
+      actorUserId: userId,
+      action: "team.leave",
+      targetType: "clinic_membership",
+      targetId: membership.id,
+      requestId: requestId(),
+      metadata: { roleKey: membership.roleKey, doctorId, self: true },
+    });
+
+    return { status: "left" };
+  });
+}
+
 // ---- internals -------------------------------------------------------------
 
 async function loadMembership(tx: DbTransaction, clinicId: string, membershipId: string) {

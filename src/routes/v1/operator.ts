@@ -1,6 +1,6 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 
-import { authenticatedAccount, createOperatorClinic, listOperatorClinics } from "../../auth/service.js";
+import { authenticatedAccount, confirmPhoneChange, createOperatorClinic, listOperatorClinics, requestPhoneChange, requestRecoveryEmail } from "../../auth/service.js";
 import { normalizePhoneToE164 } from "../../auth/phone.js";
 import { EntitlementsSchema, PackageKeySchema, entitlementsResponse } from "../../billing/entitlements.js";
 import type { Env } from "../../config/env.js";
@@ -9,6 +9,7 @@ import {
   acceptInvite,
   changeMemberRole,
   inviteMember,
+  leaveClinic,
   listMyPendingInvites,
   listTeam,
   removeMember,
@@ -362,6 +363,51 @@ const updateSettingsRoute = createRoute({
   responses: { 200: { description: "Settings updated", content: { "application/json": { schema: z.object({ settings: ClinicSettingsSchema }) } } } },
 });
 
+// ---- Flow 8 S6 · my account (SET-05) ---------------------------------------
+
+const PhoneChangeRequestSchema = z.object({ new_phone: RequiredPhoneSchema });
+const PhoneChangeConfirmSchema = z.object({
+  old_challenge_id: z.string().uuid(),
+  old_code: z.string().min(4).max(8),
+  new_challenge_id: z.string().uuid(),
+  new_code: z.string().min(4).max(8),
+});
+const RecoveryEmailSchema = z.object({ email: z.string().email() });
+
+const DeliverySchema = z.object({ mode: z.string(), dev_code: z.string().optional() });
+
+const phoneChangeRequestRoute = createRoute({
+  method: "post",
+  path: "/operator/account/phone-change/request",
+  tags: ["operator"],
+  request: { body: { content: { "application/json": { schema: PhoneChangeRequestSchema } } } },
+  responses: { 201: { description: "OTPs sent to the old and new numbers", content: { "application/json": { schema: z.object({ old_challenge_id: z.string().uuid(), new_challenge_id: z.string().uuid(), expires_at: z.string(), old_delivery: DeliverySchema, new_delivery: DeliverySchema }) } } } },
+});
+
+const phoneChangeConfirmRoute = createRoute({
+  method: "post",
+  path: "/operator/account/phone-change/confirm",
+  tags: ["operator"],
+  request: { body: { content: { "application/json": { schema: PhoneChangeConfirmSchema } } } },
+  responses: { 200: { description: "Phone number changed", content: { "application/json": { schema: z.object({ ok: z.boolean(), new_phone: z.string() }) } } } },
+});
+
+const recoveryEmailRoute = createRoute({
+  method: "post",
+  path: "/operator/account/recovery-email",
+  tags: ["operator"],
+  request: { body: { content: { "application/json": { schema: RecoveryEmailSchema } } } },
+  responses: { 201: { description: "Verification sent to the recovery email", content: { "application/json": { schema: z.object({ challenge_id: z.string().uuid(), email: z.string(), expires_at: z.string(), delivery: DeliverySchema }) } } } },
+});
+
+const leaveClinicRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/leave",
+  tags: ["operator"],
+  request: { params: ClinicIdParam },
+  responses: { 200: { description: "Left the clinic, or owner must resolve a doctor's bookings first", content: { "application/json": { schema: z.union([z.object({ status: z.literal("left") }), z.object({ status: z.literal("needs_owner_resolution"), future_bookings: z.number() })]) } } } },
+});
+
 export function createOperatorRoute(options: OperatorRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -510,6 +556,55 @@ export function createOperatorRoute(options: OperatorRouteOptions) {
     if (b.followup_nudge_enabled !== undefined) patch.followupNudgeEnabled = b.followup_nudge_enabled;
     const settings = await updateSettings(options.db, account.user.id, params.clinic_id, patch);
     return context.json({ settings: settingsResponse(settings) });
+  });
+
+  route.openapi(phoneChangeRequestRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const { new_phone } = context.req.valid("json");
+    const r = await requestPhoneChange(options.db, options.env, account.user.id, new_phone);
+    return context.json(
+      {
+        old_challenge_id: r.oldChallengeId,
+        new_challenge_id: r.newChallengeId,
+        expires_at: r.expiresAt.toISOString(),
+        old_delivery: { mode: r.oldDelivery.mode, ...(r.oldDelivery.devCode ? { dev_code: r.oldDelivery.devCode } : {}) },
+        new_delivery: { mode: r.newDelivery.mode, ...(r.newDelivery.devCode ? { dev_code: r.newDelivery.devCode } : {}) },
+      },
+      201,
+    );
+  });
+
+  route.openapi(phoneChangeConfirmRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const b = context.req.valid("json");
+    const r = await confirmPhoneChange(options.db, options.env, account.user.id, {
+      oldChallengeId: b.old_challenge_id,
+      oldCode: b.old_code,
+      newChallengeId: b.new_challenge_id,
+      newCode: b.new_code,
+    });
+    return context.json({ ok: true, new_phone: r.newPhone });
+  });
+
+  route.openapi(recoveryEmailRoute, async (context) => {
+    // An operator session is required to reach this route (throws 401 otherwise).
+    await accountOf(context.req.header("Authorization"));
+    const { email } = context.req.valid("json");
+    const r = await requestRecoveryEmail(options.db, options.env, { email, surface: "operator", purpose: "operator_recovery" });
+    return context.json(
+      { challenge_id: r.challengeId, email: r.email, expires_at: r.expiresAt.toISOString(), delivery: { mode: r.delivery.mode, ...(r.delivery.devCode ? { dev_code: r.delivery.devCode } : {}) } },
+      201,
+    );
+  });
+
+  route.openapi(leaveClinicRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const result = await leaveClinic(options.db, account.user.id, params.clinic_id);
+    if (result.status === "needs_owner_resolution") {
+      return context.json({ status: "needs_owner_resolution" as const, future_bookings: result.futureBookings });
+    }
+    return context.json({ status: "left" as const });
   });
 
   return route;
