@@ -169,6 +169,13 @@
       "when": 1782044100000,
       "tag": "0023_flow8_team_view",
       "breakpoints": false
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1782045000000,
+      "tag": "0024_flow8_review_moderation",
+      "breakpoints": false
     }
   ]
 }

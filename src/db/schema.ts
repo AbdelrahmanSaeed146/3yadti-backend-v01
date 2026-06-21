@@ -423,6 +423,10 @@ export const reviewReports = pgTable(
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
     clinicSlug: text("clinic_slug").notNull(),
+    // Flow 8 S4: an operator reports a SPECIFIC review (null for the public
+    // clinic-level report form) and we record who flagged it.
+    reviewId: uuid("review_id").references(() => reviews.id, { onDelete: "set null" }),
+    reportedByUserId: uuid("reported_by_user_id").references(() => users.id, { onDelete: "set null" }),
     reason: text("reason").notNull(),
     details: text("details"),
     contact: text("contact"),
@@ -432,6 +436,7 @@ export const reviewReports = pgTable(
   (table) => ({
     tenantCreatedIdx: index("idx_review_reports_tenant_created_at").on(table.tenantId, table.createdAt),
     statusIdx: index("idx_review_reports_status").on(table.status),
+    reviewIdx: index("idx_review_reports_review_id").on(table.reviewId),
   }),
 );
 

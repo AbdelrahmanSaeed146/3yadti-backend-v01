@@ -16,6 +16,7 @@ import {
   type TeamMember,
 } from "../../operator/team.js";
 import { declineRequest, executeRequest, listRequests, type OperatorRequestSummary } from "../../operator/requests.js";
+import { listReviews, reportReview, type OperatorReview } from "../../operator/reviews.js";
 import { accountUser, membershipResponse } from "./auth.js";
 
 type OperatorRouteOptions = {
@@ -279,6 +280,46 @@ const declineRequestRoute = createRoute({
   responses: { 200: { description: "Request declined with a note", content: { "application/json": { schema: z.object({ status: z.literal("declined"), request_id: z.string().uuid() }) } } } },
 });
 
+// ---- Flow 8 S4 · reviews (CAT-03) ------------------------------------------
+
+const ReviewParam = ClinicIdParam.extend({ review_id: z.string().uuid() });
+
+const OperatorReviewSchema = z.object({
+  id: z.string().uuid(),
+  doctor_id: z.string().uuid().nullable(),
+  doctor_name: z.string().nullable(),
+  clinic_rating: z.number().nullable(),
+  doctor_rating: z.number().nullable(),
+  body: z.string().nullable(),
+  doctor_body: z.string().nullable(),
+  clinic_body: z.string().nullable(),
+  patient_display_name: z.string(),
+  status: z.string(),
+  created_at: z.string(),
+  reported: z.boolean(),
+});
+
+const ReportReviewSchema = z.object({
+  reason: z.string().trim().min(1).max(120),
+  details: z.string().trim().max(1000).optional(),
+});
+
+const listReviewsRoute = createRoute({
+  method: "get",
+  path: "/operator/clinics/{clinic_id}/reviews",
+  tags: ["operator"],
+  request: { params: ClinicIdParam },
+  responses: { 200: { description: "Clinic reviews (own-scoped for doctors)", content: { "application/json": { schema: z.object({ reviews: z.array(OperatorReviewSchema) }) } } } },
+});
+
+const reportReviewRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/reviews/{review_id}/report",
+  tags: ["operator"],
+  request: { params: ReviewParam, body: { content: { "application/json": { schema: ReportReviewSchema } } } },
+  responses: { 200: { description: "Review reported to platform moderation", content: { "application/json": { schema: z.object({ status: z.literal("reported"), review_id: z.string().uuid(), report_id: z.string().uuid() }) } } } },
+});
+
 export function createOperatorRoute(options: OperatorRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -389,7 +430,39 @@ export function createOperatorRoute(options: OperatorRouteOptions) {
     return context.json({ status: "declined" as const, request_id: result.requestId });
   });
 
+  route.openapi(listReviewsRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const list = await listReviews(options.db, account.user.id, params.clinic_id);
+    return context.json({ reviews: list.map(reviewResponse) });
+  });
+
+  route.openapi(reportReviewRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const result = await reportReview(options.db, account.user.id, params.clinic_id, params.review_id, { reason: payload.reason, details: payload.details });
+    return context.json({ status: "reported" as const, review_id: result.reviewId, report_id: result.reportId });
+  });
+
   return route;
+}
+
+function reviewResponse(r: OperatorReview) {
+  return {
+    id: r.id,
+    doctor_id: r.doctorId,
+    doctor_name: r.doctorName,
+    clinic_rating: r.clinicRating,
+    doctor_rating: r.doctorRating,
+    body: r.body,
+    doctor_body: r.doctorBody,
+    clinic_body: r.clinicBody,
+    patient_display_name: r.patientDisplayName,
+    status: r.status,
+    created_at: r.createdAt,
+    reported: r.reported,
+  };
 }
 
 function requestSummaryResponse(r: OperatorRequestSummary) {
