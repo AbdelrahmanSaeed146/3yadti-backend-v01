@@ -256,7 +256,7 @@ export async function confirmPhoneChange(
    build — the dev code (`OTP_DEV_CODE`) verifies; the real Team-number WhatsApp
    send lands in the pre-prod hardening pass. */
 
-export const HOT_ACTIONS = ["cancel", "auto_pay"] as const;
+export const HOT_ACTIONS = ["cancel", "auto_pay", "data_export"] as const;
 export type HotAction = (typeof HOT_ACTIONS)[number];
 
 function hotActionPurpose(action: HotAction): string {

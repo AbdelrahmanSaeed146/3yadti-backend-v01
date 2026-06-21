@@ -4,6 +4,7 @@ import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
 import { createArrivalRoute } from "./arrival.js";
 import { createAuthRoute } from "./auth.js";
+import { createOperatorAuditRoute } from "./operator-audit.js";
 import { createBookingRoute } from "./booking.js";
 import { createManageRoute } from "./manage.js";
 import { createOperatorRoute } from "./operator.js";
@@ -61,6 +62,7 @@ export function createV1Route(options: V1RouteOptions = {}) {
     v1Route.route("/", createOperatorPatientsRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createOperatorWaitlistRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createOperatorReportsRoute({ db: options.db, env: options.env }));
+    v1Route.route("/", createOperatorAuditRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createPublicDiscoveryRoute({ db: options.db }));
     v1Route.route("/", createBookingRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createPatientRoute({ db: options.db, env: options.env }));
