@@ -903,3 +903,57 @@ over a booked date through the UI → booking **cancelled** (API-verified) → I
 block on a free date → CLOSURE; **0 new console errors** (the lone React #418 is
 pre-existing app-wide). All `f6s4-%` prod smoke/UI data purged (0 leftover).
 Commits: backend `bb2d5db`, operator `d9030f3`. **Flow 6 is COMPLETE (S0–S4).**
+
+---
+
+## §20 — Flow 7 · S1: foundations + patient roster/detail (read)
+
+**Scope:** the operator patient directory — `GET /operator/clinics/{id}/patients`
+(roster: search by name OR phone digits, doctor own-scope, phone gated by
+`patient.view_phone`, anonymised shells) and `GET .../patients/{patient_id}`
+(detail HUB: visit history with **price snapshots**, dependents, upcoming, internal
+notes, patient-facing instructions, plus a `can.*` affordance map). Read-only;
+the write pens land in S2/S3.
+
+**Migration `0021_flow7_foundations`** (additive): two new tenant-RLS tables —
+`patient_notes` (internal clinic memory, ALL staff incl. own-doctor write, the
+patient NEVER sees them; append-only list) and `patient_instructions` (the ONE
+doctor/owner-written, patient-VISIBLE field; one current row per (tenant,patient),
+upserted). RLS tenant-isolation policies + `app_runtime` grants. Seeds the
+remaining Flow-7 perms (PERMISSIONS_SEED_CATALOG §3): `patient.edit`,
+`patient.change_phone`, `patient.notes.view`, `patient.notes.add`,
+`patient.instructions.write`, `patient.erase`, `waitlist.manage` — grants
+owner 7 / manager 6 / reception 6 / doctor 3 (instructions = owner + own-doctor
+only; notes = all roles; edit/phone/erase/waitlist = O/M/R, never doctor).
+`patient.view`/`patient.view_phone` already seeded (0020). Applied to **prod**
+(verified 2 tables + 7 perms + 22 grants + 2 RLS policies).
+
+**New code:** `src/patients/operator.ts` (`listPatients` + `getPatient`; doctor
+"own patient" = has an appointment under her at this clinic; visits = Seen count,
+no-shows = NoShow, last_visit = max Seen; flags optin/reminders_off/unverified/
+anonymized — anonymized = `patient_clinic_profiles.erased_at` set OR global
+`is_anonymized`; anonymous shells hide name+phone) + route `operator-patients.ts`
+mounted in `routes/v1/index.ts`. Tests `tests/flow7-patients.test.ts` (9).
+
+**Verify:** full DB suite **161 passed (21 files)** on isolated Neon branch
+`flow7-s1-verify` (`br-dark-wind-asgsqmjk`) — the lone excluded file is
+`flow5-walkin` (pre-existing time-of-day-fragile seed: a fixed 09:00 appointment
+overlaps a `now()` appointment for the same doctor when Cairo wall-clock ∈
+~08:30–09:30; the run was at 08:56 Cairo. Unrelated to Flow 7's additive changes;
+not modified, scope discipline). Deploy: `railway up` (`/ready` passed). Deployed
+E2E smoke via **real OTP login** (dev 123456 → live-signed operator JWT, the
+robust path — opaque-token smokes never exercised JWT verify) — list/detail/search
+all assert green, data cleaned.
+
+**Frontend (operator):** `patients/page.tsx` + `patients/[id]/page.tsx` real-mode
+paths behind `operatorDataMode()` (mock preserved): `RealPatientsList` (real
+roster, backend search) + read-only `RealPatientHub` (identity, at-this-clinic,
+instructions, internal notes, visit history with price). `client.ts` gains
+`getPatients`/`getPatientDetail` + types. Session/token/tenant resolve in a
+post-hydration effect. `tsc`/`eslint`/`next build` clean. **Bug caught + fixed in
+the real-mode drive:** the detail HUB crashed with "Invalid time value" — `formatDay`
+expects a date-only string (`new Date(\`${iso}T12:00:00Z\`)`) but real data passes
+full ISO timestamps; fixed by slicing `.slice(0,10)` before `formatDay`. Headless
+drive (vs deployed API) PASS: list + detail render real patient/visits/instructions/
+note/price; **0 new console errors** (lone React #418 pre-existing). All `f7s1-%`
+prod smoke/drive data purged (0 leftover).

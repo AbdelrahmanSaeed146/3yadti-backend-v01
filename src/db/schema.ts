@@ -701,6 +701,53 @@ export const patientConsents = pgTable(
   }),
 );
 
+// --- Flow 7 patient pens (tenant RLS) ---
+// Internal clinic notes: ALL staff (incl. own-doctor) write; the patient NEVER
+// sees them. Append-only list. (migration 0021)
+export const patientNotes = pgTable(
+  "patient_notes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    patientId: uuid("patient_id")
+      .notNull()
+      .references(() => patients.id, { onDelete: "cascade" }),
+    body: text("body").notNull(),
+    authorUserId: uuid("author_user_id").references(() => users.id, { onDelete: "set null" }),
+    authorRole: text("author_role"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantPatientIdx: index("idx_patient_notes_tenant_patient_created").on(table.tenantId, table.patientId, table.createdAt),
+  }),
+);
+
+// The ONE doctor/owner-written, patient-VISIBLE field. Single current instruction
+// per (tenant, patient) — upserted. (migration 0021)
+export const patientInstructions = pgTable(
+  "patient_instructions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    patientId: uuid("patient_id")
+      .notNull()
+      .references(() => patients.id, { onDelete: "cascade" }),
+    body: text("body").notNull(),
+    authorUserId: uuid("author_user_id").references(() => users.id, { onDelete: "set null" }),
+    authorDoctorId: uuid("author_doctor_id").references(() => doctors.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantPatientIdx: index("idx_patient_instructions_tenant_patient").on(table.tenantId, table.patientId),
+    tenantPatientUnique: uniqueIndex("uq_patient_instructions_tenant_patient").on(table.tenantId, table.patientId),
+  }),
+);
+
 // --- Booking funnel session + holds (tenant RLS) ---
 
 export const bookingSessions = pgTable(
