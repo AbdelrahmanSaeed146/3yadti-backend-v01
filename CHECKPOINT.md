@@ -957,3 +957,36 @@ full ISO timestamps; fixed by slicing `.slice(0,10)` before `formatDay`. Headles
 drive (vs deployed API) PASS: list + detail render real patient/visits/instructions/
 note/price; **0 new console errors** (lone React #418 pre-existing). All `f7s1-%`
 prod smoke/drive data purged (0 leftover).
+
+---
+
+## §21 — Flow 7 · S2: patient mutations (edit / notes / instructions)
+
+**Scope (NO migration — reuses 0021):** the three patient-detail write pens.
+- `PATCH /operator/clinics/{id}/patients/{patient_id}` — **fix name/details, silent
+  Category A** (journeys §P1.18). `patient.edit` is O/M/R, so a doctor 403s at the
+  gate. Updates the GLOBAL `patients` row (the person's real name). No patient
+  message. Audit `patient.edit` `{category: A_silent}`.
+- `POST .../patients/{patient_id}/notes` — internal clinic note. `patient.notes.add`
+  held by ALL roles; a doctor is own-scoped (peer patient → 404). Patient NEVER
+  sees it. Audit `patient.note.add`.
+- `POST .../patients/{patient_id}/instructions` — the patient-facing pen. OWNER or
+  own-DOCTOR only (manager/reception 403); single current row per (tenant,patient),
+  upserted. Patient-VISIBLE but no push. Audit `patient.instructions.write`.
+
+**Code:** `updatePatientDetails` / `addPatientNote` / `setPatientInstructions` in
+`src/patients/operator.ts` + 3 routes in `operator-patients.ts`. Tests
+`tests/flow7-mutations.test.ts` (11). **Full DB suite 180 passed (23 files)** on
+isolated Neon branch `flow7-s1-verify` — flow5-walkin now GREEN (was the
+time-of-day flake, run was past ~09:30 Cairo, confirming the diagnosis). Deploy:
+`railway up` (no migration; `/ready` passed). Deployed smoke (real OTP login →
+PATCH name + POST note + POST instructions → re-GET asserts) green, cleaned.
+
+**Frontend (operator):** `RealPatientHub` gains the write affordances gated by
+`detail.can.*`: edit-details (reuses `EditPatientDrawer` → PATCH), add-note input
+(O/M/R/own-doctor), instructions inline editor (owner/own-doctor) — each refetches
+on success with a toast. `client.ts` gains `updatePatient`/`addPatientNote`/
+`setPatientInstructions`. `tsc`/`eslint`/`next build` clean. Headless real-mode
+drive (vs deployed API) PASS: add-note + edit-instructions **through the UI** both
+round-trip and persist; **0 new console errors** (lone React #418 pre-existing).
+All `f7s2-%` prod data purged (0 leftover).

@@ -3,7 +3,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { authenticatedAccount } from "../../auth/service.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
-import { getPatient, listPatients } from "../../patients/operator.js";
+import { addPatientNote, getPatient, listPatients, setPatientInstructions, updatePatientDetails } from "../../patients/operator.js";
 
 type OperatorPatientsRouteOptions = { db: Db; env: Env };
 
@@ -89,6 +89,39 @@ const detailRoute = createRoute({
   },
 });
 
+const UpdatePatientBodySchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  dob: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  gender: z.string().trim().max(40).nullable().optional(),
+});
+
+const NoteBodySchema = z.object({ body: z.string().trim().min(1).max(2000) });
+const InstructionsBodySchema = z.object({ body: z.string().trim().min(1).max(2000) });
+
+const updatePatientRoute = createRoute({
+  method: "patch",
+  path: "/operator/clinics/{clinic_id}/patients/{patient_id}",
+  tags: ["operator-patients"],
+  request: { params: PatientParamsSchema, body: { content: { "application/json": { schema: UpdatePatientBodySchema } } } },
+  responses: { 200: { description: "Patient details fixed (silent Category A)", content: { "application/json": { schema: z.object({ ok: z.boolean() }) } } } },
+});
+
+const addNoteRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/patients/{patient_id}/notes",
+  tags: ["operator-patients"],
+  request: { params: PatientParamsSchema, body: { content: { "application/json": { schema: NoteBodySchema } } } },
+  responses: { 201: { description: "Internal note added (patient never sees it)", content: { "application/json": { schema: NoteSchema } } } },
+});
+
+const setInstructionsRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/patients/{patient_id}/instructions",
+  tags: ["operator-patients"],
+  request: { params: PatientParamsSchema, body: { content: { "application/json": { schema: InstructionsBodySchema } } } },
+  responses: { 200: { description: "Patient-facing instructions saved (owner / own-doctor)", content: { "application/json": { schema: z.object({ body: z.string(), updated_at: z.string().datetime() }) } } } },
+});
+
 export function createOperatorPatientsRoute(options: OperatorPatientsRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -103,6 +136,34 @@ export function createOperatorPatientsRoute(options: OperatorPatientsRouteOption
     const account = await operator(context.req.header("Authorization"));
     const params = context.req.valid("param");
     return context.json(await getPatient(options.db, account.user.id, params.clinic_id, params.patient_id));
+  });
+
+  route.openapi(updatePatientRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const result = await updatePatientDetails(options.db, account.user.id, params.clinic_id, params.patient_id, {
+      name: body.name,
+      dob: body.dob,
+      gender: body.gender,
+    });
+    return context.json(result);
+  });
+
+  route.openapi(addNoteRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const note = await addPatientNote(options.db, account.user.id, params.clinic_id, params.patient_id, body.body);
+    return context.json(note, 201);
+  });
+
+  route.openapi(setInstructionsRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const result = await setPatientInstructions(options.db, account.user.id, params.clinic_id, params.patient_id, body.body);
+    return context.json(result);
   });
 
   return route;

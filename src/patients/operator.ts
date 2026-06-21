@@ -1,10 +1,16 @@
 import { sql } from "drizzle-orm";
 
+import { writeAuditLog } from "../audit/service.js";
 import { hasPermission, requirePermission } from "../auth/permissions.js";
 import { ownDoctorId } from "../bookings/service.js";
 import type { Db } from "../db/client.js";
 import { type DbTransaction, runWithTenant } from "../db/tenant.js";
+import { getRequestContext } from "../http/middleware/request-context.js";
 import { ApiError } from "../http/errors.js";
+
+function currentRequestId() {
+  return getRequestContext()?.requestId ?? "system";
+}
 
 /**
  * Flow 7 · Operator patient directory (PTS-01 / PTS-02).
@@ -380,4 +386,142 @@ export async function assertPatientVisible(
       throw new ApiError(404, "not_found", "Patient not found");
     }
   }
+}
+
+/* ------------------------------ S2: mutations ----------------------------- */
+
+/**
+ * Fix a patient's name / details — PTS-05, the **silent Category A** edit
+ * (journeys §P1.18). `patient.edit` is O/M/R only, so a doctor 403s at the gate;
+ * no own-scope branch is needed. The patient row is GLOBAL — a name fix is the
+ * person's real name across clinics. No patient message ever fires.
+ */
+export async function updatePatientDetails(
+  db: Db,
+  userId: string,
+  clinicId: string,
+  patientId: string,
+  input: { name?: string | undefined; dob?: string | null | undefined; gender?: string | null | undefined },
+): Promise<{ ok: true }> {
+  await requirePermission(db, userId, clinicId, "patient.edit");
+
+  return runWithTenant(db, clinicId, async (tx) => {
+    await assertPatientVisible(tx, clinicId, patientId, null);
+    await tx.execute(sql`
+      UPDATE patients SET
+        display_name = COALESCE(${input.name ?? null}, display_name),
+        date_of_birth = COALESCE(${input.dob ?? null}, date_of_birth),
+        gender = COALESCE(${input.gender ?? null}, gender),
+        updated_at = now()
+      WHERE id = ${patientId}::uuid
+    `);
+    await writeAuditLog(tx, {
+      action: "patient.edit",
+      targetType: "patient",
+      targetId: patientId,
+      tenantId: clinicId,
+      actorUserId: userId,
+      requestId: currentRequestId(),
+      metadata: { category: "A_silent", fields: Object.keys(input).filter((k) => (input as Record<string, unknown>)[k] !== undefined) },
+    });
+    return { ok: true };
+  });
+}
+
+/**
+ * Add an internal clinic note (PTS-02). `patient.notes.add` is held by ALL roles;
+ * a doctor is own-scoped (her own patients only). The patient NEVER sees these.
+ */
+export async function addPatientNote(
+  db: Db,
+  userId: string,
+  clinicId: string,
+  patientId: string,
+  body: string,
+): Promise<PatientNote> {
+  const { roleKey } = await requirePermission(db, userId, clinicId, "patient.notes.add");
+  const text = body.trim();
+  if (!text) {
+    throw new ApiError(422, "validation_error", "Note cannot be empty", [{ field: "body", reason: "required" }]);
+  }
+
+  return runWithTenant(db, clinicId, async (tx) => {
+    const ownDoctor = roleKey === "doctor" ? await ownDoctorId(tx, clinicId, userId) : null;
+    if (roleKey === "doctor" && !ownDoctor) {
+      throw new ApiError(404, "not_found", "Patient not found");
+    }
+    await assertPatientVisible(tx, clinicId, patientId, ownDoctor);
+
+    const rows = (
+      await tx.execute(sql`
+        INSERT INTO patient_notes (tenant_id, patient_id, body, author_user_id, author_role)
+        VALUES (${clinicId}::uuid, ${patientId}::uuid, ${text}, ${userId}::uuid, ${roleKey})
+        RETURNING id, body, author_role, created_at
+      `)
+    ).rows as unknown as Array<{ id: string; body: string; author_role: string | null; created_at: string }>;
+
+    await writeAuditLog(tx, {
+      action: "patient.note.add",
+      targetType: "patient",
+      targetId: patientId,
+      tenantId: clinicId,
+      actorUserId: userId,
+      requestId: currentRequestId(),
+      metadata: { note_id: rows[0]!.id },
+    });
+
+    const r = rows[0]!;
+    return { id: r.id, body: r.body, author_role: r.author_role, created_at: new Date(r.created_at).toISOString() };
+  });
+}
+
+/**
+ * Write the patient-facing instructions field (PTS-02). `patient.instructions.write`
+ * is OWNER or own-DOCTOR only (manager/reception 403 at the gate). A single
+ * current instruction per (tenant, patient) — upserted. Patient-VISIBLE (shows on
+ * the patient's profile) but no push message fires here.
+ */
+export async function setPatientInstructions(
+  db: Db,
+  userId: string,
+  clinicId: string,
+  patientId: string,
+  body: string,
+): Promise<{ body: string; updated_at: string }> {
+  const { roleKey } = await requirePermission(db, userId, clinicId, "patient.instructions.write");
+  const text = body.trim();
+  if (!text) {
+    throw new ApiError(422, "validation_error", "Instructions cannot be empty", [{ field: "body", reason: "required" }]);
+  }
+
+  return runWithTenant(db, clinicId, async (tx) => {
+    const ownDoctor = roleKey === "doctor" ? await ownDoctorId(tx, clinicId, userId) : null;
+    if (roleKey === "doctor" && !ownDoctor) {
+      throw new ApiError(404, "not_found", "Patient not found");
+    }
+    await assertPatientVisible(tx, clinicId, patientId, ownDoctor);
+
+    const rows = (
+      await tx.execute(sql`
+        INSERT INTO patient_instructions (tenant_id, patient_id, body, author_user_id, author_doctor_id)
+        VALUES (${clinicId}::uuid, ${patientId}::uuid, ${text}, ${userId}::uuid, ${ownDoctor})
+        ON CONFLICT (tenant_id, patient_id) DO UPDATE
+          SET body = EXCLUDED.body, author_user_id = EXCLUDED.author_user_id, author_doctor_id = EXCLUDED.author_doctor_id, updated_at = now()
+        RETURNING body, updated_at
+      `)
+    ).rows as unknown as Array<{ body: string; updated_at: string }>;
+
+    await writeAuditLog(tx, {
+      action: "patient.instructions.write",
+      targetType: "patient",
+      targetId: patientId,
+      tenantId: clinicId,
+      actorUserId: userId,
+      requestId: currentRequestId(),
+      metadata: { patient_visible: true },
+    });
+
+    const r = rows[0]!;
+    return { body: r.body, updated_at: new Date(r.updated_at).toISOString() };
+  });
 }
