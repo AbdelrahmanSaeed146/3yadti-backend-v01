@@ -144,6 +144,7 @@ export async function listSlots(
       day: input.day,
       timezone: tenant.timezone,
       serviceDurationMinutes,
+      leadTimeMinutes: tenant.leadTimeMinutes,
     });
 
     return {
@@ -189,6 +190,7 @@ export async function createHold(
         startsAt,
         serviceDurationMinutes,
         timezone: tenant.timezone,
+        leadTimeMinutes: tenant.leadTimeMinutes,
       }))
     ) {
       throw new ApiError(422, "validation_error", "That time is not bookable", [{ field: "starts_at", reason: "unavailable" }]);
@@ -609,7 +611,7 @@ async function activeSessionHold(tx: DbTransaction, sessionId: string) {
 
 async function tenantById(tx: DbTransaction, tenantId: string) {
   const rows = await tx
-    .select({ slug: tenants.slug, displayName: tenants.displayName, timezone: tenants.timezone, packageKey: tenants.packageKey })
+    .select({ slug: tenants.slug, displayName: tenants.displayName, timezone: tenants.timezone, packageKey: tenants.packageKey, leadTimeMinutes: tenants.leadTimeMinutes })
     .from(tenants)
     .where(eq(tenants.id, tenantId))
     .limit(1);
@@ -664,9 +666,9 @@ export async function appointmentRangeConflict(tx: DbTransaction, doctorId: stri
  */
 export async function slotIsBookable(
   tx: DbTransaction,
-  input: { doctorId: string; branchId: string; startsAt: Date; serviceDurationMinutes: number; timezone: string },
+  input: { doctorId: string; branchId: string; startsAt: Date; serviceDurationMinutes: number; timezone: string; leadTimeMinutes?: number },
 ): Promise<boolean> {
-  if (input.startsAt.getTime() < Date.now() + LEAD_TIME_MINUTES * 60_000) {
+  if (input.startsAt.getTime() < Date.now() + (input.leadTimeMinutes ?? LEAD_TIME_MINUTES) * 60_000) {
     return false;
   }
 

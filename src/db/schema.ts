@@ -29,6 +29,13 @@ export const tenants = pgTable(
     packageKey: text("package_key").notNull().default("free"),
     promoCode: text("promo_code"),
     cardOnFile: boolean("card_on_file").notNull().default(false),
+    // Flow 8 S4/SET-01 — operator-tunable clinic settings. Defaults mirror the
+    // platform constants so behaviour is unchanged until an owner edits them.
+    announcement: text("announcement"),
+    leadTimeMinutes: integer("lead_time_minutes").notNull().default(30),
+    cancelCutoffMinutes: integer("cancel_cutoff_minutes").notNull().default(120),
+    rescheduleCutoffMinutes: integer("reschedule_cutoff_minutes").notNull().default(120),
+    followupNudgeEnabled: boolean("followup_nudge_enabled").notNull().default(false),
     onboardingCompletedAt: timestamp("onboarding_completed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

@@ -55,7 +55,9 @@ export async function getManageView(db: Db, env: Env, rawToken: string) {
     const tenant = await tenantRow(tx, tenantId);
     const names = await displayNames(tx, appointment);
     const entitlements = resolveEntitlements(tenant.packageKey);
-    const cutoffOk = appointment.startsAt.getTime() - Date.now() >= CANCEL_CUTOFF_MINUTES * 60_000;
+    const msUntil = appointment.startsAt.getTime() - Date.now();
+    const cancelOk = msUntil >= tenant.cancelCutoffMinutes * 60_000;
+    const rescheduleOk = msUntil >= tenant.rescheduleCutoffMinutes * 60_000;
     const isActive = ACTIVE_STATES.includes(appointment.state);
 
     // Flow 5 live queue: two honest numbers + the "running ~N min late" badge,
@@ -74,9 +76,9 @@ export async function getManageView(db: Db, env: Env, rawToken: string) {
       ticket_number: appointment.ticketNumber,
       price_snapshot_egp: appointment.priceSnapshotEgp,
       currency: appointment.currency,
-      can_cancel: isActive && cutoffOk,
-      can_reschedule: isActive && cutoffOk,
-      cutoff_minutes: CANCEL_CUTOFF_MINUTES,
+      can_cancel: isActive && cancelOk,
+      can_reschedule: isActive && rescheduleOk,
+      cutoff_minutes: tenant.cancelCutoffMinutes,
       whatsapp_automation: entitlements.features.whatsappAutomation,
       in_session: signals.inSession,
       now_serving: signals.nowServing,
@@ -93,7 +95,8 @@ export async function cancelAppointment(db: Db, env: Env, rawToken: string) {
 
   return runWithTenant(db, tenantId, async (tx) => {
     const appointment = await loadAppointmentRow(tx, appointmentId);
-    assertWithinCutoff(appointment.startsAt, "cancel");
+    const tenant = await tenantRow(tx, tenantId);
+    assertWithinCutoff(appointment.startsAt, "cancel", tenant.cancelCutoffMinutes);
 
     await transitionAppointment(tx, {
       appointmentId,
@@ -124,6 +127,7 @@ export async function rescheduleOptions(db: Db, env: Env, rawToken: string, day:
       day,
       timezone: tenant.timezone,
       serviceDurationMinutes,
+      leadTimeMinutes: tenant.leadTimeMinutes,
     });
 
     return {
@@ -149,7 +153,7 @@ export async function rescheduleAppointment(db: Db, env: Env, rawToken: string, 
   return runWithTenant(db, tenantId, async (tx) => {
     const appointment = await loadAppointmentRow(tx, appointmentId);
     const tenant = await tenantRow(tx, tenantId);
-    assertWithinCutoff(appointment.startsAt, "reschedule");
+    assertWithinCutoff(appointment.startsAt, "reschedule", tenant.rescheduleCutoffMinutes);
 
     const serviceDurationMinutes = await loadActiveServiceDuration(tx, appointment.serviceId);
     const endsAt = new Date(startsAt.getTime() + serviceDurationMinutes * 60_000);
@@ -161,6 +165,7 @@ export async function rescheduleAppointment(db: Db, env: Env, rawToken: string, 
         startsAt,
         serviceDurationMinutes,
         timezone: tenant.timezone,
+        leadTimeMinutes: tenant.leadTimeMinutes,
       }))
     ) {
       throw new ApiError(422, "validation_error", "That time is not bookable", [{ field: "starts_at", reason: "unavailable" }]);
@@ -258,7 +263,15 @@ async function loadAppointmentRow(tx: DbTransaction, appointmentId: string): Pro
 
 async function tenantRow(tx: DbTransaction, tenantId: string) {
   const rows = await tx
-    .select({ slug: tenants.slug, displayName: tenants.displayName, timezone: tenants.timezone, packageKey: tenants.packageKey })
+    .select({
+      slug: tenants.slug,
+      displayName: tenants.displayName,
+      timezone: tenants.timezone,
+      packageKey: tenants.packageKey,
+      leadTimeMinutes: tenants.leadTimeMinutes,
+      cancelCutoffMinutes: tenants.cancelCutoffMinutes,
+      rescheduleCutoffMinutes: tenants.rescheduleCutoffMinutes,
+    })
     .from(tenants)
     .where(eq(tenants.id, tenantId))
     .limit(1);
@@ -285,8 +298,8 @@ async function displayNames(tx: DbTransaction, appointment: AppointmentRow) {
   };
 }
 
-function assertWithinCutoff(startsAt: Date, action: "cancel" | "reschedule") {
-  if (startsAt.getTime() - Date.now() < CANCEL_CUTOFF_MINUTES * 60_000) {
+function assertWithinCutoff(startsAt: Date, action: "cancel" | "reschedule", cutoffMinutes: number = CANCEL_CUTOFF_MINUTES) {
+  if (startsAt.getTime() - Date.now() < cutoffMinutes * 60_000) {
     throw new ApiError(422, "validation_error", `It's too close to the appointment to ${action} online. Please contact the clinic.`, [
       { field: action, reason: "cutoff_passed" },
     ]);

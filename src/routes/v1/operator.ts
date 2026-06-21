@@ -17,6 +17,7 @@ import {
 } from "../../operator/team.js";
 import { declineRequest, executeRequest, listRequests, type OperatorRequestSummary } from "../../operator/requests.js";
 import { listReviews, reportReview, type OperatorReview } from "../../operator/reviews.js";
+import { getSettings, updateSettings, type ClinicSettings } from "../../operator/settings.js";
 import { accountUser, membershipResponse } from "./auth.js";
 
 type OperatorRouteOptions = {
@@ -320,6 +321,47 @@ const reportReviewRoute = createRoute({
   responses: { 200: { description: "Review reported to platform moderation", content: { "application/json": { schema: z.object({ status: z.literal("reported"), review_id: z.string().uuid(), report_id: z.string().uuid() }) } } } },
 });
 
+// ---- Flow 8 S5 · clinic settings (SET-01) ----------------------------------
+
+const ClinicSettingsSchema = z.object({
+  display_name: z.string(),
+  contact_phone_e164: z.string().nullable(),
+  announcement: z.string().nullable(),
+  lead_time_minutes: z.number(),
+  cancel_cutoff_minutes: z.number(),
+  reschedule_cutoff_minutes: z.number(),
+  followup_nudge_enabled: z.boolean(),
+  package_key: z.string(),
+});
+
+const UpdateSettingsSchema = z
+  .object({
+    display_name: z.string().trim().min(2).max(120).optional(),
+    contact_phone_e164: z.string().trim().max(20).nullable().optional(),
+    announcement: z.string().trim().max(280).nullable().optional(),
+    lead_time_minutes: z.number().int().min(0).max(720).optional(),
+    cancel_cutoff_minutes: z.number().int().min(0).max(1440).optional(),
+    reschedule_cutoff_minutes: z.number().int().min(0).max(1440).optional(),
+    followup_nudge_enabled: z.boolean().optional(),
+  })
+  .strict();
+
+const getSettingsRoute = createRoute({
+  method: "get",
+  path: "/operator/clinics/{clinic_id}/settings",
+  tags: ["operator"],
+  request: { params: ClinicIdParam },
+  responses: { 200: { description: "Clinic settings", content: { "application/json": { schema: z.object({ settings: ClinicSettingsSchema }) } } } },
+});
+
+const updateSettingsRoute = createRoute({
+  method: "patch",
+  path: "/operator/clinics/{clinic_id}/settings",
+  tags: ["operator"],
+  request: { params: ClinicIdParam, body: { content: { "application/json": { schema: UpdateSettingsSchema } } } },
+  responses: { 200: { description: "Settings updated", content: { "application/json": { schema: z.object({ settings: ClinicSettingsSchema }) } } } },
+});
+
 export function createOperatorRoute(options: OperatorRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -445,7 +487,45 @@ export function createOperatorRoute(options: OperatorRouteOptions) {
     return context.json({ status: "reported" as const, review_id: result.reviewId, report_id: result.reportId });
   });
 
+  route.openapi(getSettingsRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const settings = await getSettings(options.db, account.user.id, params.clinic_id);
+    return context.json({ settings: settingsResponse(settings) });
+  });
+
+  route.openapi(updateSettingsRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const b = context.req.valid("json");
+    // Map only the keys the caller actually sent (snake → camel), so omitted
+    // fields are left untouched.
+    const patch: Parameters<typeof updateSettings>[3] = {};
+    if (b.display_name !== undefined) patch.displayName = b.display_name;
+    if (b.contact_phone_e164 !== undefined) patch.contactPhoneE164 = b.contact_phone_e164;
+    if (b.announcement !== undefined) patch.announcement = b.announcement;
+    if (b.lead_time_minutes !== undefined) patch.leadTimeMinutes = b.lead_time_minutes;
+    if (b.cancel_cutoff_minutes !== undefined) patch.cancelCutoffMinutes = b.cancel_cutoff_minutes;
+    if (b.reschedule_cutoff_minutes !== undefined) patch.rescheduleCutoffMinutes = b.reschedule_cutoff_minutes;
+    if (b.followup_nudge_enabled !== undefined) patch.followupNudgeEnabled = b.followup_nudge_enabled;
+    const settings = await updateSettings(options.db, account.user.id, params.clinic_id, patch);
+    return context.json({ settings: settingsResponse(settings) });
+  });
+
   return route;
+}
+
+function settingsResponse(s: ClinicSettings) {
+  return {
+    display_name: s.displayName,
+    contact_phone_e164: s.contactPhoneE164,
+    announcement: s.announcement,
+    lead_time_minutes: s.leadTimeMinutes,
+    cancel_cutoff_minutes: s.cancelCutoffMinutes,
+    reschedule_cutoff_minutes: s.rescheduleCutoffMinutes,
+    followup_nudge_enabled: s.followupNudgeEnabled,
+    package_key: s.packageKey,
+  };
 }
 
 function reviewResponse(r: OperatorReview) {

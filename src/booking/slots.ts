@@ -53,8 +53,9 @@ const TERMINAL_STATES = sql`'CancelledByPatient', 'CancelledByClinic', 'NoShow',
 
 export async function listDoctorSlots(
   tx: DbTransaction,
-  input: { doctorId: string; branchId?: string | null; day: string; timezone: string; serviceDurationMinutes: number },
+  input: { doctorId: string; branchId?: string | null; day: string; timezone: string; serviceDurationMinutes: number; leadTimeMinutes?: number },
 ): Promise<DoctorSlot[]> {
+  const leadMinutes = input.leadTimeMinutes ?? LEAD_TIME_MINUTES;
   const ruleBranchFilter = input.branchId ? sql`AND r.branch_id = ${input.branchId}::uuid` : sql``;
   const excBranchFilter = input.branchId ? sql`AND e.branch_id = ${input.branchId}::uuid` : sql``;
   const dur = input.serviceDurationMinutes;
@@ -129,7 +130,7 @@ export async function listDoctorSlots(
           )
       ) AS held
     FROM grid g
-    WHERE (g.local_start AT TIME ZONE ${input.timezone}) >= now() + make_interval(mins => ${LEAD_TIME_MINUTES})
+    WHERE (g.local_start AT TIME ZONE ${input.timezone}) >= now() + make_interval(mins => ${leadMinutes})
     ORDER BY starts_at
   `);
 

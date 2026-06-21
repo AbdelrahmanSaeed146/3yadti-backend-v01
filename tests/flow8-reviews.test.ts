@@ -91,7 +91,7 @@ describeWithDb("Flow 8 — reviews (S4)", () => {
     const other = await seedDoctor(tenantId, null, `rev-other-${Date.now() % 100000}`);
     const rMine = await seedReview(tenantId, mine, { doctorRating: 5 });
     const rOther = await seedReview(tenantId, other, { doctorRating: 4 });
-    const rClinic = await seedReview(tenantId, null, { clinicRating: 5, doctorRating: undefined });
+    const rClinic = await seedReview(tenantId, null, { clinicRating: 5 });
 
     const ownerList = await listReviews(db, users.owner, tenantId);
     expect(ownerList.map((r) => r.id).sort()).toEqual([rMine, rOther, rClinic].sort());
