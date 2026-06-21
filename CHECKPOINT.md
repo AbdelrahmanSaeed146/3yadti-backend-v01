@@ -1051,3 +1051,63 @@ needs the consent code). `client.ts` gains
 new number in the HUB header, then erasure **through the UI** flips the name to
 "Erased patient"; **0 new console errors** (lone React #418 pre-existing). All
 `f7s3-%` prod data purged (0 leftover).
+
+---
+
+## §23 — Flow 7 · S4: operator waitlist management (PTS-03, Pro+)
+
+**Scope:** the operator waiting list. Staff only **add** (a caller, by phone, at the
+FIFO END) and **remove** (a still-waiting entry). The refill is **100% system-driven**
+(`src/waitlist/offer.ts` already fires the 30-min offer to #1 when a slot frees and
+rolls forward) — there is **NO manual offer trigger** here, and no one can jump the
+line; a confirmed booking is never displaced. `waitlist.manage` is O/M/R (doctors
+403); the feature is gated to Pro+ (402 otherwise). Add + remove are patient-touch
+**Category A** (silent — no message, no credit).
+
+- `GET /operator/clinics/{id}/waitlist?doctor_id=&date=` — FIFO list for a doctor on
+  a day (default = clinic-local today). 1-based `position` among live (active|offered)
+  entries; each offered entry carries its live offer's `offer_expires_at` ("N min
+  left"); `source` = `patient_online` | `operator_phone` (the channel label).
+- `POST .../waitlist` — add by phone to the END. Resolves/registers the patient on
+  the phone via `resolveManualBookingPatient(kind:"new")` (a brand-new number stays
+  UNVERIFIED per the §0 noise law); the partial unique
+  `uq_waitlist_entries_one_active` → **409** (one active per person per doctor+day);
+  Pro+ gate → **402**. Audit `waitlist.add {category: A_silent, source: operator_phone}`.
+- `DELETE .../waitlist/{entry_id}` — remove a `'active'` entry (→ `'removed'`,
+  `left_at`). A live offer (`'offered'`) **blocks removal → 409** (the offer owns it);
+  unknown/terminal → 404. Never touches appointments. Audit `waitlist.remove`.
+
+**Migration `0022_waitlist_source`** (additive, applied to **prod** — `source` column
+present, default `'patient_online'`): one `ALTER TABLE waitlist_entries ADD COLUMN IF
+NOT EXISTS source text NOT NULL DEFAULT 'patient_online'`. Table-level grants + the
+0009 tenant_isolation RLS policy already cover the new column.
+
+**New code:** `src/waitlist/operator.ts` (`listWaitlist` / `addToWaitlist` /
+`removeFromWaitlist` + helpers; the `cause`-walking `isUniqueViolation`/`pgErrorCode`
+so drizzle's wrapped 23505 surfaces) + `src/routes/v1/operator-waitlist.ts` (3 routes)
+mounted in `routes/v1/index.ts`. Tests `tests/flow7-waitlist.test.ts` (8): FIFO list +
+positions + offer expiry, add-to-end + source + audit, one-active 409, Pro+ 402,
+doctor 403 (add+list), remove active + audit, remove-mid-offer 409, unknown 404.
+
+**Verify:** flow7-waitlist **8 passed**; full suite **196 passed (25 files)** on
+isolated Neon branch `flow7-s1-verify` (unpooled; 40s timeout to ride out remote
+latency). `tsc`/`build` clean. Deploy: migrate prod (`db:migrate`) then `railway up`
+(`/ready` 200). Deployed E2E smoke (real OTP login → list/add/dup-409/remove/
+offered-409/unknown-404 over the live API): `list0_offered`, `add_position=2`,
+`added_source=operator_phone`, `dup_status=409`, `remove_status=200`,
+`remove_offered_status=409`, `remove_unknown_status=404` → **S4 SMOKE OK**, cleaned.
+
+**Frontend (operator):** `waitlist/page.tsx` real-mode `RealWaitlist` behind
+`operatorDataMode()` (mock preserved): doctor picker from `listOperatorDoctors`, FIFO
+list with server positions + offer countdown, add-by-phone modal (POST; 402/409
+mapped to calm copy), per-row remove (DELETE; mid-offer 409 mapped), the system-refill
+contract banner. `client.ts` gains `getOperatorWaitlist`/`addToOperatorWaitlist`/
+`removeFromOperatorWaitlist` + `OperatorWaitlistEntry`. `tsc`/`eslint`/`next build`
+clean (offer countdown reads a `loadedAt` snapshot, not `Date.now()` in render, per the
+`react-hooks/purity` rule). Headless real-mode drive (operator :3001 vs **deployed**
+API) PASS: the seeded FIFO list renders, add-by-phone lands the caller at the END
+(`[Waiter One, Waiter Two, S4 Caller]`), remove drops a waiting entry; **0 new console
+errors**. All `f7s4-%` prod data purged (0 leftover).
+
+**Flow 7 status:** all four slices (S1 roster/detail · S2 edit/notes/instructions ·
+S3 phone-change/erasure · S4 waitlist) are built, deployed, and verified end-to-end.

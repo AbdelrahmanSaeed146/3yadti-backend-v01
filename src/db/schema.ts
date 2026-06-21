@@ -1010,6 +1010,9 @@ export const waitlistEntries = pgTable(
     guardianUserId: uuid("guardian_user_id").references(() => users.id, { onDelete: "set null" }),
     preferredDate: date("preferred_date").notNull(),
     status: text("status").notNull().default("active"),
+    // 'patient_online' (self-serve funnel) | 'operator_phone' (reception add). Drives
+    // the PTS-03 "by phone (reception)" vs "online" channel label.
+    source: text("source").notNull().default("patient_online"),
     position: integer("position"),
     joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow(),
     leftAt: timestamp("left_at", { withTimezone: true }),
