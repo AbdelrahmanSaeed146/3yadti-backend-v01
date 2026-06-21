@@ -5,6 +5,16 @@ import { normalizePhoneToE164 } from "../../auth/phone.js";
 import { EntitlementsSchema, PackageKeySchema, entitlementsResponse } from "../../billing/entitlements.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
+import {
+  acceptInvite,
+  changeMemberRole,
+  inviteMember,
+  listMyPendingInvites,
+  listTeam,
+  removeMember,
+  type RemoveResolution,
+  type TeamMember,
+} from "../../operator/team.js";
 import { accountUser, membershipResponse } from "./auth.js";
 
 type OperatorRouteOptions = {
@@ -109,6 +119,103 @@ const createClinicRoute = createRoute({
   },
 });
 
+// ---- Flow 8 S2 · team (TM-01) + invite accept (OPR-02) ---------------------
+
+const ClinicIdParam = z.object({ clinic_id: z.string().uuid() });
+const MembershipParam = ClinicIdParam.extend({ membership_id: z.string().uuid() });
+const InvitableRoleSchema = z.enum(["manager", "reception", "doctor"]);
+
+const RequiredPhoneSchema = z.string().transform((rawPhone, context) => {
+  const phoneE164 = normalizePhoneToE164(rawPhone);
+  if (!phoneE164) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid phone number" });
+    return z.NEVER;
+  }
+  return phoneE164;
+});
+
+const TeamMemberSchema = z.object({
+  membership_id: z.string().uuid(),
+  user_id: z.string().uuid(),
+  display_name: z.string(),
+  phone_e164: z.string().nullable(),
+  role_key: z.string(),
+  status: z.string(),
+  is_self: z.boolean(),
+  doctor_id: z.string().uuid().nullable(),
+});
+
+const InviteSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  phone: RequiredPhoneSchema,
+  role_key: InvitableRoleSchema,
+});
+
+const ChangeRoleSchema = z.object({ role_key: InvitableRoleSchema });
+
+const RemoveSchema = z
+  .object({
+    resolution: z
+      .union([
+        z.object({ mode: z.literal("reassign"), substitute_doctor_id: z.string().uuid() }),
+        z.object({ mode: z.literal("cancel") }),
+      ])
+      .optional(),
+  })
+  .optional();
+
+const RemoveResultSchema = z.union([
+  z.object({ status: z.literal("removed"), membership_id: z.string().uuid(), resolved: z.object({ reassigned: z.number(), cancelled: z.number() }) }),
+  z.object({ status: z.literal("needs_resolution"), membership_id: z.string().uuid(), doctor_id: z.string().uuid(), future_bookings: z.number() }),
+]);
+
+const listTeamRoute = createRoute({
+  method: "get",
+  path: "/operator/clinics/{clinic_id}/team",
+  tags: ["operator"],
+  request: { params: ClinicIdParam },
+  responses: { 200: { description: "Clinic team roster", content: { "application/json": { schema: z.object({ team: z.array(TeamMemberSchema) }) } } } },
+});
+
+const inviteRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/team-invites",
+  tags: ["operator"],
+  request: { params: ClinicIdParam, body: { content: { "application/json": { schema: InviteSchema } } } },
+  responses: { 201: { description: "Member invited (loginable account created)", content: { "application/json": { schema: z.object({ member: TeamMemberSchema }) } } } },
+});
+
+const changeRoleRoute = createRoute({
+  method: "patch",
+  path: "/operator/clinics/{clinic_id}/memberships/{membership_id}",
+  tags: ["operator"],
+  request: { params: MembershipParam, body: { content: { "application/json": { schema: ChangeRoleSchema } } } },
+  responses: { 200: { description: "Member role updated", content: { "application/json": { schema: z.object({ member: TeamMemberSchema }) } } } },
+});
+
+const removeRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/memberships/{membership_id}:remove",
+  tags: ["operator"],
+  request: { params: MembershipParam, body: { content: { "application/json": { schema: RemoveSchema } }, required: false } },
+  responses: { 200: { description: "Member removed, or resolution required (M-LEAVE-DR)", content: { "application/json": { schema: RemoveResultSchema } } } },
+});
+
+const listInvitesRoute = createRoute({
+  method: "get",
+  path: "/operator/invites",
+  tags: ["operator"],
+  responses: { 200: { description: "The caller's pending invites", content: { "application/json": { schema: z.object({ invites: z.array(z.object({ membership_id: z.string().uuid(), tenant_id: z.string().uuid(), role_key: z.string() })) }) } } } },
+});
+
+const acceptInviteRoute = createRoute({
+  method: "post",
+  path: "/operator/invites/{membership_id}:accept",
+  tags: ["operator"],
+  request: { params: z.object({ membership_id: z.string().uuid() }) },
+  responses: { 200: { description: "Invite accepted", content: { "application/json": { schema: z.object({ clinic_id: z.string().uuid(), role_key: z.string() }) } } } },
+});
+
 export function createOperatorRoute(options: OperatorRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -141,7 +248,75 @@ export function createOperatorRoute(options: OperatorRouteOptions) {
     return context.json({ clinic: createdClinicResponse(clinic) }, 201);
   });
 
+  const accountOf = (authHeader: string | undefined) => authenticatedAccount(options.db, options.env, authHeader, "operator");
+
+  route.openapi(listTeamRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const team = await listTeam(options.db, account.user.id, params.clinic_id);
+    return context.json({ team: team.map(teamMemberResponse) });
+  });
+
+  route.openapi(inviteRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const member = await inviteMember(options.db, account.user.id, params.clinic_id, { name: payload.name, phoneE164: payload.phone, roleKey: payload.role_key });
+    return context.json({ member: teamMemberResponse(member) }, 201);
+  });
+
+  route.openapi(changeRoleRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const member = await changeMemberRole(options.db, account.user.id, params.clinic_id, params.membership_id, payload.role_key);
+    return context.json({ member: teamMemberResponse(member) });
+  });
+
+  route.openapi(removeRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    let resolution: RemoveResolution;
+    if (body?.resolution?.mode === "reassign") {
+      resolution = { mode: "reassign", substituteDoctorId: body.resolution.substitute_doctor_id };
+    } else if (body?.resolution?.mode === "cancel") {
+      resolution = { mode: "cancel" };
+    }
+    const result = await removeMember(options.db, account.user.id, params.clinic_id, params.membership_id, resolution);
+    if (result.status === "needs_resolution") {
+      return context.json({ status: "needs_resolution" as const, membership_id: result.membershipId, doctor_id: result.doctorId, future_bookings: result.futureBookings });
+    }
+    return context.json({ status: "removed" as const, membership_id: result.membershipId, resolved: result.resolved });
+  });
+
+  route.openapi(listInvitesRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const invites = await listMyPendingInvites(options.db, account.user.id);
+    return context.json({ invites: invites.map((i) => ({ membership_id: i.membershipId, tenant_id: i.tenantId, role_key: i.roleKey })) });
+  });
+
+  route.openapi(acceptInviteRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const result = await acceptInvite(options.db, account.user.id, params.membership_id);
+    return context.json({ clinic_id: result.clinicId, role_key: result.roleKey });
+  });
+
   return route;
+}
+
+function teamMemberResponse(member: TeamMember) {
+  return {
+    membership_id: member.membershipId,
+    user_id: member.userId,
+    display_name: member.displayName,
+    phone_e164: member.phoneE164,
+    role_key: member.roleKey,
+    status: member.status,
+    is_self: member.isSelf,
+    doctor_id: member.doctorId,
+  };
 }
 
 function withoutUndefined<T extends Record<string, unknown>>(record: T) {
