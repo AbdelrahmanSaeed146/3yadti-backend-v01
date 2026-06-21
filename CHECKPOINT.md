@@ -990,3 +990,64 @@ on success with a toast. `client.ts` gains `updatePatient`/`addPatientNote`/
 drive (vs deployed API) PASS: add-note + edit-instructions **through the UI** both
 round-trip and persist; **0 new console errors** (lone React #418 pre-existing).
 All `f7s2-%` prod data purged (0 leftover).
+
+---
+
+## §22 — Flow 7 · S3: operator-assisted phone change + erasure (two-step OTP)
+
+**Scope (NO migration — reuses 0021):** the two patient-identity sub-flows, both
+**two-step OTP** (operator triggers → PATIENT reads the code back → operator enters;
+no session is minted for the patient). `patient.change_phone` / `patient.erase` are
+O/M/R only, so a doctor 403s at the gate (no own-scope branch).
+- **Phone change (§P3.7, M-PHONE) — Category B.** `POST .../phone-change/otp` fires
+  an OTP to the **NEW** number; pre-checks reject the patient's current number (422
+  `same_number`) and a number already held by **another** patient/user (409
+  `conflict` → "contact support"; merging humans is a support job). `POST
+  .../phone-change` verifies the code, swaps the primary `patient_phones` row, and —
+  if the patient has a linked account (`patients.primary_user_id`) — keeps the
+  primary `user_phones` row in sync so the patient can still log in. Re-checks the
+  conflict at confirm. Audit `patient.change_phone {category: B_patient_touch}`.
+- **Erasure (§P6.17, M-ERASE-OP) — Category C.** Per-clinic **anonymize-in-place**:
+  `POST .../erasure-requests/otp` first **blocks on a future active booking**
+  (`Confirmed|Reminded|AwaitingConfirm|CheckedIn` with `starts_at > now()` → 409
+  "cancel first, erase after"), then fires an OTP to the patient's **OWN** number.
+  `POST .../erasure-requests` verifies the code **belongs to the patient's own
+  number** (else 401 — a stray challenge can't erase), re-checks the future-booking
+  race, then sets `patient_clinic_profiles.erased_at`, kills reminders + marketing,
+  and records a `patient_erasure_requests` row (`scope: clinic`, `completed`).
+  Bookings stay as anonymous shells (history kept; roster/detail render "Erased
+  patient"). Audit `patient.erase {category: C_destructive, patient_confirmed: true}`.
+
+**New code:** `src/patients/operator-identity.ts` (the 4 service fns + helpers
+`primaryPatientPhone` / `patientPrimaryUserId` / `phoneTakenByOther` /
+`assertNoFutureBooking`) + 4 routes in `operator-patients.ts` (route handlers
+normalize phone→E.164 / OTP code and 422 on invalid). New exported
+`verifyOperatorOtpChallenge(db, env, challengeId, code)` in `src/auth/service.ts` —
+verifies+consumes a `patient_login` OTP and returns its phone, **without** issuing a
+session (the operator stays the actor). Tests `tests/flow7-identity.test.ts` (8):
+phone-change success + `user_phones` sync, 409 taken, 422 same-number, 403 doctor;
+erasure 409 future-block, 403 doctor, 401 wrong-number code, success
+anonymize + audit.
+
+**Verify:** flow7 suite (3 files) **29 passed** on isolated Neon branch
+`flow7-s1-verify` (`br-dark-wind-asgsqmjk`, **unpooled** endpoint — the pooler
+rejects the `role` startup param). Full suite **188 passed (24 files)**: a single
+5s-timeout pass flagged 19 latency flakes on the heavy booking/patient files
+(`flow4-self-service`, `booking-funnel`, `flow6-holds`) over the remote branch — all
+**34 green** on a 40s-timeout re-run; none touch the S3 surface. `tsc`/`build` clean.
+Deploy: `railway up` (no migration; deployed pre-checkpoint). Deployed E2E smoke
+(real OTP login → phone-change otp+confirm → erasure otp+confirm → re-GET asserts):
+`pc_new_phone` + `detail_phone` = new number, `er_body.erased=true`, `detail_flags`
+include `anonymized`, `detail_name="Erased patient"` → **S3 SMOKE OK**, cleaned.
+
+**Frontend (operator):** `RealPatientHub` gains **Change phone** + **Erasure**
+buttons (gated by `detail.can.change_phone` / `.erase`, hidden when anonymized)
+opening two-step OTP modals `RealChangePhoneModal` / `RealEraseModal` (new-phone →
+"Send code" → code → "Confirm"; erasure shows the future-booking block inline and
+needs the consent code). `client.ts` gains
+`requestPatientPhoneChangeOtp`/`confirmPatientPhoneChange`/`requestPatientErasureOtp`/
+`confirmPatientErasure`. `tsc`/`eslint`/`next build` clean. Headless real-mode drive
+(operator :3001 vs **deployed** API) PASS: phone-change **through the UI** lands the
+new number in the HUB header, then erasure **through the UI** flips the name to
+"Erased patient"; **0 new console errors** (lone React #418 pre-existing). All
+`f7s3-%` prod data purged (0 leftover).

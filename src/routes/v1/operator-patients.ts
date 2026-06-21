@@ -1,9 +1,17 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 
 import { authenticatedAccount } from "../../auth/service.js";
+import { normalizeOtpCode, normalizePhoneToE164 } from "../../auth/phone.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
+import { ApiError } from "../../http/errors.js";
 import { addPatientNote, getPatient, listPatients, setPatientInstructions, updatePatientDetails } from "../../patients/operator.js";
+import {
+  confirmPatientErasure,
+  confirmPatientPhoneChange,
+  requestPatientErasureOtp,
+  requestPatientPhoneChangeOtp,
+} from "../../patients/operator-identity.js";
 
 type OperatorPatientsRouteOptions = { db: Db; env: Env };
 
@@ -122,6 +130,42 @@ const setInstructionsRoute = createRoute({
   responses: { 200: { description: "Patient-facing instructions saved (owner / own-doctor)", content: { "application/json": { schema: z.object({ body: z.string(), updated_at: z.string().datetime() }) } } } },
 });
 
+const PhoneChangeOtpBody = z.object({ new_phone: z.string().trim().min(8).max(20) });
+const OtpConfirmBody = z.object({ challenge_id: z.string().uuid(), code: z.string().trim().min(4).max(12) });
+const OtpResultSchema = z.object({ challenge_id: z.string().uuid(), expires_at: z.string().datetime(), delivery: z.any() });
+
+const phoneChangeOtpRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/patients/{patient_id}/phone-change/otp",
+  tags: ["operator-patients"],
+  request: { params: PatientParamsSchema, body: { content: { "application/json": { schema: PhoneChangeOtpBody } } } },
+  responses: { 201: { description: "OTP sent to the NEW number (the patient reads it back)", content: { "application/json": { schema: OtpResultSchema } } } },
+});
+
+const phoneChangeConfirmRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/patients/{patient_id}/phone-change",
+  tags: ["operator-patients"],
+  request: { params: PatientParamsSchema, body: { content: { "application/json": { schema: OtpConfirmBody } } } },
+  responses: { 200: { description: "Phone changed (Category B; verified)", content: { "application/json": { schema: z.object({ new_phone: z.string() }) } } } },
+});
+
+const erasureOtpRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/patients/{patient_id}/erasure-requests/otp",
+  tags: ["operator-patients"],
+  request: { params: PatientParamsSchema },
+  responses: { 201: { description: "OTP sent to the patient's own number to confirm erasure (future-booking blocks first)", content: { "application/json": { schema: OtpResultSchema } } } },
+});
+
+const erasureConfirmRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/patients/{patient_id}/erasure-requests",
+  tags: ["operator-patients"],
+  request: { params: PatientParamsSchema, body: { content: { "application/json": { schema: OtpConfirmBody } } } },
+  responses: { 200: { description: "Erased in place at this clinic (anonymous shell; history kept)", content: { "application/json": { schema: z.object({ erased: z.boolean(), clinics_erased: z.number() }) } } } },
+});
+
 export function createOperatorPatientsRoute(options: OperatorPatientsRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -163,6 +207,43 @@ export function createOperatorPatientsRoute(options: OperatorPatientsRouteOption
     const params = context.req.valid("param");
     const body = context.req.valid("json");
     const result = await setPatientInstructions(options.db, account.user.id, params.clinic_id, params.patient_id, body.body);
+    return context.json(result);
+  });
+
+  route.openapi(phoneChangeOtpRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const phone = normalizePhoneToE164(body.new_phone);
+    if (!phone) throw new ApiError(422, "validation_error", "Invalid phone number", [{ field: "new_phone", reason: "invalid" }]);
+    const result = await requestPatientPhoneChangeOtp(options.db, options.env, account.user.id, params.clinic_id, params.patient_id, phone);
+    return context.json(result, 201);
+  });
+
+  route.openapi(phoneChangeConfirmRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const code = normalizeOtpCode(body.code);
+    if (!code) throw new ApiError(422, "validation_error", "Invalid OTP code", [{ field: "code", reason: "invalid" }]);
+    const result = await confirmPatientPhoneChange(options.db, options.env, account.user.id, params.clinic_id, params.patient_id, body.challenge_id, code);
+    return context.json(result);
+  });
+
+  route.openapi(erasureOtpRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const result = await requestPatientErasureOtp(options.db, options.env, account.user.id, params.clinic_id, params.patient_id);
+    return context.json(result, 201);
+  });
+
+  route.openapi(erasureConfirmRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const code = normalizeOtpCode(body.code);
+    if (!code) throw new ApiError(422, "validation_error", "Invalid OTP code", [{ field: "code", reason: "invalid" }]);
+    const result = await confirmPatientErasure(options.db, options.env, account.user.id, params.clinic_id, params.patient_id, body.challenge_id, code);
     return context.json(result);
   });
 

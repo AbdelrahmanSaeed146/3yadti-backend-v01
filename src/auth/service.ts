@@ -180,6 +180,27 @@ async function verifyChallengeCode(db: Db, env: Env, challengeId: string, code: 
   await db.update(otpChallenges).set({ consumedAt: new Date() }).where(eq(otpChallenges.id, challenge.id));
 }
 
+/**
+ * Verify + consume a single patient_login OTP challenge and return its phone.
+ * Used by operator-assisted flows (Flow 7 phone-change / erasure) where the
+ * operator holds the challenge id and the patient reads back the code, but the
+ * actor is the operator (no session is issued). Throws 401/429 on bad/expired/
+ * locked code (recordOtpFailure always throws on mismatch).
+ */
+export async function verifyOperatorOtpChallenge(db: Db, env: Env, challengeId: string, code: string): Promise<{ phoneE164: string }> {
+  const challenge = await challengeById(db, challengeId);
+  if (!challenge || challenge.purpose !== "patient_login") {
+    throw new ApiError(401, "unauthenticated", "Invalid OTP challenge");
+  }
+  ensureChallengeCanBeChecked(challenge);
+  const expectedHash = otpHash(env.JWT_SECRET, challenge.id, challenge.phoneE164, challenge.purpose, code);
+  if (challenge.codeHash !== expectedHash) {
+    await recordOtpFailure(db, challenge);
+  }
+  await db.update(otpChallenges).set({ consumedAt: new Date() }).where(eq(otpChallenges.id, challenge.id));
+  return { phoneE164: challenge.phoneE164 };
+}
+
 export async function confirmPhoneChange(
   db: Db,
   env: Env,
