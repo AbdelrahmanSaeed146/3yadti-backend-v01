@@ -14,7 +14,9 @@ export type ErrorCode =
   | "validation_error"
   | "internal_error"
   | "package_required"
-  | "precondition_required";
+  | "precondition_required"
+  | "service_in_use"
+  | "last_active_service";
 
 export type ApiErrorBody = {
   error: {

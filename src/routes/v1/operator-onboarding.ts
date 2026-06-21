@@ -10,6 +10,7 @@ import {
   createBranch,
   createDoctor,
   createService,
+  deleteService,
   listAvailabilityRules,
   listBranches,
   listDoctorServices,
@@ -20,6 +21,7 @@ import {
   replaceDoctorServices,
   replacePaymentMethods,
   updateClinicProfile,
+  updateService,
   updateSubscriptionSelection,
 } from "../../operator/onboarding.js";
 
@@ -30,6 +32,8 @@ type OperatorOnboardingRouteOptions = {
 
 const IdParamsSchema = z.object({ clinic_id: z.string().uuid() });
 const DoctorParamsSchema = IdParamsSchema.extend({ doctor_id: z.string().uuid() });
+const ServiceParamsSchema = IdParamsSchema.extend({ service_id: z.string().uuid() });
+const ListServicesQuerySchema = z.object({ include_hidden: z.enum(["true", "false"]).optional() });
 const DurationSchema = z.union([z.literal(10), z.literal(15), z.literal(20), z.literal(30), z.literal(60)]);
 const TimeSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 const PackageKeySchema = z.enum(["free", "starter", "pro", "premium"]);
@@ -166,6 +170,16 @@ const CreateServiceSchema = z.object({
   duration_minutes: DurationSchema,
   price_egp: z.number().int().min(0).optional(),
 });
+const UpdateServiceSchema = z
+  .object({
+    name: z.string().trim().min(2).max(120).optional(),
+    duration_minutes: DurationSchema.optional(),
+    price_egp: z.number().int().min(0).nullable().optional(),
+    status: z.enum(["active", "hidden"]).optional(),
+  })
+  .refine((patch) => Object.values(patch).some((value) => value !== undefined), {
+    message: "at least one field is required",
+  });
 const DoctorServiceInputSchema = z.object({
   services: z.array(z.object({ service_id: z.string().uuid(), price_override_egp: z.number().int().min(0).optional() })),
 });
@@ -263,7 +277,7 @@ const listServicesRoute = createRoute({
   method: "get",
   path: "/operator/clinics/{clinic_id}/services",
   tags: ["operator-onboarding"],
-  request: { params: IdParamsSchema },
+  request: { params: IdParamsSchema, query: ListServicesQuerySchema },
   responses: { 200: { description: "Clinic services", content: { "application/json": { schema: z.object({ services: z.array(ServiceSchema) }) } } } },
 });
 const createServiceRoute = createRoute({
@@ -272,6 +286,20 @@ const createServiceRoute = createRoute({
   tags: ["operator-onboarding"],
   request: { params: IdParamsSchema, body: { content: { "application/json": { schema: CreateServiceSchema } } } },
   responses: { 201: { description: "Service created", content: { "application/json": { schema: z.object({ service: ServiceSchema }) } } } },
+});
+const updateServiceRoute = createRoute({
+  method: "patch",
+  path: "/operator/clinics/{clinic_id}/services/{service_id}",
+  tags: ["operator-onboarding"],
+  request: { params: ServiceParamsSchema, body: { content: { "application/json": { schema: UpdateServiceSchema } } } },
+  responses: { 200: { description: "Service updated", content: { "application/json": { schema: z.object({ service: ServiceSchema }) } } } },
+});
+const deleteServiceRoute = createRoute({
+  method: "delete",
+  path: "/operator/clinics/{clinic_id}/services/{service_id}",
+  tags: ["operator-onboarding"],
+  request: { params: ServiceParamsSchema },
+  responses: { 200: { description: "Service deleted", content: { "application/json": { schema: z.object({ deleted: z.boolean() }) } } } },
 });
 const replaceDoctorServicesRoute = createRoute({
   method: "put",
@@ -417,7 +445,8 @@ function registerServices(route: OpenAPIHono, options: OperatorOnboardingRouteOp
   route.openapi(listServicesRoute, async (context) => {
     const account = await operatorAccount(options, context.req.header("Authorization"));
     const params = context.req.valid("param");
-    const serviceRows = await listServices(options.db, account.user.id, params.clinic_id);
+    const query = context.req.valid("query");
+    const serviceRows = await listServices(options.db, account.user.id, params.clinic_id, query.include_hidden === "true");
     return context.json({ services: serviceRows.map(serviceResponse) });
   });
   route.openapi(createServiceRoute, async (context) => {
@@ -425,6 +454,30 @@ function registerServices(route: OpenAPIHono, options: OperatorOnboardingRouteOp
     const params = context.req.valid("param");
     const service = await createService(options.db, account.user.id, params.clinic_id, serviceInput(context.req.valid("json")));
     return context.json({ service: serviceResponse(service) }, 201);
+  });
+  route.openapi(updateServiceRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const service = await updateService(
+      options.db,
+      account.user.id,
+      params.clinic_id,
+      params.service_id,
+      withoutUndefined({
+        name: payload.name,
+        durationMinutes: payload.duration_minutes,
+        priceEgp: payload.price_egp,
+        status: payload.status,
+      }),
+    );
+    return context.json({ service: serviceResponse(service) });
+  });
+  route.openapi(deleteServiceRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    await deleteService(options.db, account.user.id, params.clinic_id, params.service_id);
+    return context.json({ deleted: true });
   });
 }
 

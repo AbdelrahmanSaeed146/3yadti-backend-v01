@@ -1,7 +1,8 @@
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, ne, notInArray, sql } from "drizzle-orm";
 
 import type { Db } from "../db/client.js";
 import {
+  appointments,
   availabilityRules,
   branches,
   clinicMemberships,
@@ -13,6 +14,7 @@ import {
   tenants,
 } from "../db/schema.js";
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
+import { withPermission } from "../auth/permissions.js";
 import { assertCanAddBranch, assertCanAddDoctor, assertCountsWithinPlan } from "../billing/entitlements.js";
 import { ApiError } from "../http/errors.js";
 import {
@@ -64,6 +66,15 @@ export type CreateServiceInput = {
   name: string;
   durationMinutes: 10 | 15 | 20 | 30 | 60;
   priceEgp?: number;
+};
+
+export type UpdateServiceInput = {
+  name?: string;
+  durationMinutes?: 10 | 15 | 20 | 30 | 60;
+  priceEgp?: number | null;
+  /** Catalog management only flips between active <-> hidden; 'archived' is
+   *  reserved for the delete-with-history path. */
+  status?: "active" | "hidden";
 };
 
 export type DoctorServiceInput = {
@@ -263,23 +274,97 @@ export async function createDoctor(db: Db, userId: string, clinicId: string, inp
   );
 }
 
-export async function listServices(db: Db, userId: string, clinicId: string) {
-  return withSetupAccess(db, userId, clinicId, (tx) =>
-    tx.select().from(services).where(eq(services.status, "active")).orderBy(asc(services.name)),
+// Service catalog (CAT-01). Gated by the seeded permission catalog, not the
+// legacy owner/manager setup gate: VIEW is held by all four roles (so reception
+// can read the catalog for walk-ins; the doctor for her own queue), while
+// create/edit/hide/delete need service.manage (owner/manager only).
+export async function listServices(db: Db, userId: string, clinicId: string, includeHidden = false) {
+  return withPermission(db, userId, clinicId, "service.view", (tx) =>
+    tx
+      .select()
+      .from(services)
+      .where(includeHidden ? inArray(services.status, ["active", "hidden"]) : eq(services.status, "active"))
+      .orderBy(asc(services.name)),
   );
 }
 
 export async function createService(db: Db, userId: string, clinicId: string, input: CreateServiceInput) {
   return handleUniqueConflict(async () =>
-    withSetupAccess(db, userId, clinicId, async (tx) => {
+    withPermission(db, userId, clinicId, "service.manage", async (tx) => {
       const insertedServices = await tx.insert(services).values({ ...input, tenantId: clinicId }).returning();
       return insertedServices[0]!;
     }),
   );
 }
 
+export async function updateService(db: Db, userId: string, clinicId: string, serviceId: string, patch: UpdateServiceInput) {
+  return handleUniqueConflict(async () =>
+    withPermission(db, userId, clinicId, "service.manage", async (tx) => {
+      const service = await loadTenantService(tx, serviceId);
+
+      // At least one active service must remain: block taking the last active
+      // service out of 'active' (hide), so booking never has zero options.
+      if (service.status === "active" && patch.status && patch.status !== "active") {
+        await assertNotLastActiveService(tx, serviceId);
+      }
+
+      const updates: Partial<typeof services.$inferInsert> = { updatedAt: new Date() };
+      if (patch.name !== undefined) updates.name = patch.name;
+      if (patch.durationMinutes !== undefined) updates.durationMinutes = patch.durationMinutes;
+      if (patch.priceEgp !== undefined) updates.priceEgp = patch.priceEgp;
+      if (patch.status !== undefined) updates.status = patch.status;
+
+      const updated = await tx.update(services).set(updates).where(eq(services.id, serviceId)).returning();
+      return updated[0]!;
+    }),
+  );
+}
+
+export async function deleteService(db: Db, userId: string, clinicId: string, serviceId: string) {
+  return withPermission(db, userId, clinicId, "service.manage", async (tx) => {
+    const service = await loadTenantService(tx, serviceId);
+
+    // Can't remove the last active service.
+    if (service.status === "active") {
+      await assertNotLastActiveService(tx, serviceId);
+    }
+
+    // Upcoming, still-live bookings point at this service → block. The dead set
+    // mirrors the active-range exclusion (migration 0009): a cancelled / no-show /
+    // rescheduled-away appointment no longer reserves the service.
+    const upcoming = await tx
+      .select({ id: appointments.id })
+      .from(appointments)
+      .where(
+        and(
+          eq(appointments.serviceId, serviceId),
+          notInArray(appointments.state, ["CancelledByPatient", "CancelledByClinic", "NoShow", "Rescheduled"]),
+          gte(appointments.startsAt, sql`now()`),
+        ),
+      )
+      .limit(1);
+    if (upcoming.length > 0) {
+      throw new ApiError(409, "service_in_use", "This service has upcoming bookings. Hide it instead of deleting.");
+    }
+
+    // No future bookings: hard-delete (doctor_services cascade). Past bookings
+    // restrict the appointments FK so history is preserved — that restrict
+    // violation maps to the same 409 (hide, don't delete).
+    try {
+      await tx.delete(services).where(eq(services.id, serviceId));
+    } catch (error) {
+      if (isForeignKeyViolation(error)) {
+        throw new ApiError(409, "service_in_use", "This service has booking history. Hide it instead of deleting.");
+      }
+      throw error;
+    }
+
+    return { id: serviceId };
+  });
+}
+
 export async function replaceDoctorServices(db: Db, userId: string, clinicId: string, doctorId: string, inputs: DoctorServiceInput[]) {
-  return withSetupAccess(db, userId, clinicId, async (tx) => {
+  return withPermission(db, userId, clinicId, "doctor_service.manage", async (tx) => {
     await ensureActiveDoctor(tx, doctorId);
     await ensureActiveServices(tx, inputs.map((input) => input.serviceId));
     await tx.delete(doctorServices).where(eq(doctorServices.doctorId, doctorId));
@@ -293,10 +378,31 @@ export async function replaceDoctorServices(db: Db, userId: string, clinicId: st
 }
 
 export async function listDoctorServices(db: Db, userId: string, clinicId: string, doctorId: string) {
-  return withSetupAccess(db, userId, clinicId, async (tx) => {
+  return withPermission(db, userId, clinicId, "service.view", async (tx) => {
     await ensureActiveDoctor(tx, doctorId);
     return doctorServiceRows(tx, doctorId);
   });
+}
+
+/** Load a service in the active tenant or 404 (RLS keeps this tenant-scoped, so
+ *  a cross-tenant id reads as not-found — never a 403 existence leak). */
+async function loadTenantService(tx: DbTransaction, serviceId: string) {
+  const rows = await tx.select().from(services).where(eq(services.id, serviceId)).limit(1);
+  const service = rows[0];
+  if (!service) {
+    throw new ApiError(404, "not_found", "Service not found");
+  }
+  return service;
+}
+
+async function assertNotLastActiveService(tx: DbTransaction, serviceId: string) {
+  const others = await tx
+    .select({ total: sql<number>`count(*)::int` })
+    .from(services)
+    .where(and(eq(services.status, "active"), ne(services.id, serviceId)));
+  if ((others[0]?.total ?? 0) === 0) {
+    throw new ApiError(400, "last_active_service", "At least one active service must remain.");
+  }
 }
 
 export async function replaceAvailabilityRules(db: Db, userId: string, clinicId: string, doctorId: string, inputs: AvailabilityRuleInput[]) {
@@ -372,8 +478,27 @@ async function handleUniqueConflict<T>(operation: () => Promise<T>) {
   }
 }
 
+/** Extract a PostgreSQL SQLSTATE from an error or its cause chain. Drizzle wraps
+ *  the driver error in a DrizzleQueryError, so the pg `code` sits on `.cause`. */
+function pgErrorCode(error: unknown): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string") return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
 function isUniqueViolation(error: unknown) {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "23505";
+  return pgErrorCode(error) === "23505";
+}
+
+function isForeignKeyViolation(error: unknown) {
+  // 23503 = foreign_key_violation; 23001 = restrict_violation (raised when a
+  // RESTRICT/NO ACTION delete trigger fires, e.g. appointments → services).
+  const code = pgErrorCode(error);
+  return code === "23503" || code === "23001";
 }
 
 async function setupCounts(tx: DbTransaction) {
