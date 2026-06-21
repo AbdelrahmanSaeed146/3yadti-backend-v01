@@ -206,3 +206,38 @@ export async function debitForSend(
     notificationMessageId: input.messageId,
   });
 }
+
+/**
+ * Apply a one-time credit grant (Flow 9 S3 — a `bonus_credits` offer redemption).
+ * Atomically bumps the live balance (the grant may push it ABOVE the monthly
+ * allowance — that is the point of a bonus) and records a ledger row. Must run
+ * inside the clinic's tenant transaction.
+ *
+ * NOTE (deferred to Wave-2): the monthly reset (`ensureCreditAccount`) snaps the
+ * balance back to the tier allowance, so a bonus does not survive a cycle
+ * boundary yet. Durable cross-cycle rollover rides the recharge-pack "bought
+ * credits" bucket (Wave-2), which is consumed-first and never resets.
+ */
+export async function creditBonus(
+  tx: DbTransaction,
+  tenantId: string,
+  amount: number,
+  reason: string,
+  metadata: Record<string, unknown> = {},
+): Promise<number> {
+  if (amount <= 0) return 0;
+
+  await ensureCreditAccount(tx, tenantId);
+
+  const updated = await tx
+    .update(creditAccounts)
+    .set({ balanceCredits: sql`${creditAccounts.balanceCredits} + ${amount}`, updatedAt: new Date() })
+    .where(eq(creditAccounts.tenantId, tenantId))
+    .returning({ balanceAfter: creditAccounts.balanceCredits });
+
+  const balanceAfter = updated[0]?.balanceAfter;
+  if (balanceAfter === undefined) return 0; // no wallet (cross-tenant guard)
+
+  await tx.insert(creditLedger).values({ tenantId, delta: amount, balanceAfter, reason, metadata });
+  return balanceAfter;
+}

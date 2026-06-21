@@ -1491,3 +1491,64 @@ export const creditLedger = pgTable(
     tenantCreatedIdx: index("idx_credit_ledger_tenant_created").on(table.tenantId, table.createdAt),
   }),
 );
+
+// Flow 9 S3 — the GLOBAL promo-code catalog (no tenant RLS, like roles/permissions/
+// specialties). Each code carries ONE benefit on ONE axis (price ⊥ credits).
+export const promoCodes = pgTable(
+  "promo_codes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    code: text("code").notNull(),
+    program: text("program").notNull(), // acquisition | win_back | loyalty
+    benefitAxis: text("benefit_axis").notNull(), // price | credits
+    benefitType: text("benefit_type").notNull(), // percentage | free_period | bonus_credits
+    benefitValue: integer("benefit_value").notNull(), // pct (1-100) | free months | bonus credits
+    durationKind: text("duration_kind").notNull().default("first_cycle"), // first_cycle | n_cycles | lifetime
+    durationCycles: integer("duration_cycles"),
+    eligiblePackages: text("eligible_packages").array(), // null = every tier
+    maxRedemptions: integer("max_redemptions"), // null = unlimited
+    redemptionCount: integer("redemption_count").notNull().default(0),
+    perClinicOnce: boolean("per_clinic_once").notNull().default(true),
+    startsAt: timestamp("starts_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    isActive: boolean("is_active").notNull().default(true),
+    metadata: jsonb("metadata").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    codeUnique: uniqueIndex("uq_promo_codes_code").on(table.code),
+  }),
+);
+
+// Flow 9 S3 — the tenant-scoped offers wallet: one row per code a clinic redeems.
+export const offerRedemptions = pgTable(
+  "offer_redemptions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    promoCodeId: uuid("promo_code_id")
+      .notNull()
+      .references(() => promoCodes.id, { onDelete: "restrict" }),
+    code: text("code").notNull(), // snapshot at redemption
+    program: text("program").notNull(),
+    benefitAxis: text("benefit_axis").notNull(),
+    benefitType: text("benefit_type").notNull(),
+    benefitValue: integer("benefit_value").notNull(),
+    durationKind: text("duration_kind").notNull().default("first_cycle"),
+    status: text("status").notNull().default("active"), // available | scheduled | active | used | expired
+    redeemedByUserId: uuid("redeemed_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    redeemedAt: timestamp("redeemed_at", { withTimezone: true }).notNull().defaultNow(),
+    startsAt: timestamp("starts_at", { withTimezone: true }).notNull().defaultNow(),
+    endsAt: timestamp("ends_at", { withTimezone: true }), // null = lifetime / one-time
+    metadata: jsonb("metadata").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantRedeemedIdx: index("idx_offer_redemptions_tenant_redeemed").on(table.tenantId, table.redeemedAt),
+    tenantCodeIdx: index("idx_offer_redemptions_tenant_code").on(table.tenantId, table.promoCodeId),
+  }),
+);

@@ -3,6 +3,13 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { authenticatedAccount } from "../../auth/service.js";
 import { EntitlementsSchema, PackageKeySchema } from "../../billing/entitlements.js";
 import {
+  listOffers,
+  offerResponse,
+  promoValidationResponse,
+  redeemPromoCode,
+  validatePromoCode,
+} from "../../billing/offers.js";
+import {
   cancelSubscription,
   downgradeSubscription,
   getSubscription,
@@ -38,6 +45,37 @@ const CreditsSchema = z.object({
   used: z.number(),
 });
 
+const OfferSchema = z.object({
+  id: z.string(),
+  code: z.string(),
+  program: z.string(),
+  axis: z.string(),
+  type: z.string(),
+  value: z.number(),
+  duration_kind: z.string(),
+  status: z.string(),
+  redeemed_at: z.string().nullable(),
+  starts_at: z.string().nullable(),
+  ends_at: z.string().nullable(),
+});
+
+const PromoPreviewSchema = z.object({
+  code: z.string(),
+  program: z.string(),
+  axis: z.string(),
+  type: z.string(),
+  value: z.number(),
+  duration_kind: z.string(),
+  duration_cycles: z.number().nullable(),
+});
+
+const PromoValidationSchema = z.object({
+  valid: z.boolean(),
+  reason: z.string().nullable(),
+  offer: PromoPreviewSchema.nullable(),
+  eligible_packages: z.array(z.string()).nullable(),
+});
+
 const SubscriptionSchema = z.object({
   package_key: z.string(),
   entitlements: EntitlementsSchema,
@@ -52,7 +90,7 @@ const SubscriptionSchema = z.object({
   canceled_at: z.string().nullable(),
   credits: CreditsSchema,
   available_plans: z.array(EntitlementsSchema),
-  active_offer: z.null(),
+  active_offer: OfferSchema.nullable(),
 });
 
 const SubscriptionBody = z.object({ subscription: SubscriptionSchema });
@@ -62,6 +100,10 @@ const PlanChangeSchema = z.object({ package_key: PackageKeySchema });
 const HotActionSchema = z.object({ action: z.enum(["cancel", "auto_pay"]) });
 const HotConfirmSchema = z.object({ challenge_id: z.string().uuid(), code: z.string().min(1) });
 const AutoPaySchema = HotConfirmSchema.extend({ enabled: z.boolean() });
+
+const PromoCodeSchema = z.object({ code: z.string().trim().min(1).max(40) });
+const RedeemBody = z.object({ subscription: SubscriptionSchema, offer: OfferSchema });
+const OffersBody = z.object({ offers: z.array(OfferSchema) });
 
 const ChallengeSchema = z.object({
   challenge_id: z.string(),
@@ -132,6 +174,39 @@ const autoPayRoute = createRoute({
   },
 });
 
+const validatePromoRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/promo/validate",
+  tags: ["operator"],
+  request: { params: ClinicParamsSchema, body: { content: { "application/json": { schema: PromoCodeSchema } } } },
+  responses: {
+    200: {
+      description: "Validate a promo code — shows exactly what it gives before applying (no state change)",
+      content: { "application/json": { schema: PromoValidationSchema } },
+    },
+  },
+});
+
+const redeemPromoRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/promo/redeem",
+  tags: ["operator"],
+  request: { params: ClinicParamsSchema, body: { content: { "application/json": { schema: PromoCodeSchema } } } },
+  responses: {
+    200: { description: "Redeemed — benefit applied; the refreshed panel + the new wallet entry", content: { "application/json": { schema: RedeemBody } } },
+  },
+});
+
+const listOffersRoute = createRoute({
+  method: "get",
+  path: "/operator/clinics/{clinic_id}/offers",
+  tags: ["operator"],
+  request: { params: ClinicParamsSchema },
+  responses: {
+    200: { description: "The My Offers wallet — every offer the clinic redeemed, with status", content: { "application/json": { schema: OffersBody } } },
+  },
+});
+
 export function createOperatorBillingRoute(options: OperatorBillingRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -196,6 +271,30 @@ export function createOperatorBillingRoute(options: OperatorBillingRouteOptions)
       { enabled: body.enabled, challengeId: body.challenge_id, code: body.code },
     );
     return context.json({ subscription: subscriptionResponse(view) });
+  });
+
+  route.openapi(validatePromoRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const result = await validatePromoCode(options.db, account.user.id, params.clinic_id, body.code);
+    return context.json(promoValidationResponse(result));
+  });
+
+  route.openapi(redeemPromoRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const { offer } = await redeemPromoCode(options.db, account.user.id, params.clinic_id, body.code);
+    const view = await getSubscription(options.db, account.user.id, params.clinic_id);
+    return context.json({ subscription: subscriptionResponse(view), offer: offerResponse(offer) });
+  });
+
+  route.openapi(listOffersRoute, async (context) => {
+    const account = await operator(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const offers = await listOffers(options.db, account.user.id, params.clinic_id);
+    return context.json({ offers: offers.map(offerResponse) });
   });
 
   async function operator(authorizationHeader: string | undefined) {

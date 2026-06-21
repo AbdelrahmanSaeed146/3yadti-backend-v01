@@ -3,6 +3,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { authenticatedAccount } from "../../auth/service.js";
 import { normalizePhoneToE164 } from "../../auth/phone.js";
 import { EntitlementsSchema, entitlementsResponse } from "../../billing/entitlements.js";
+import { promoValidationResponse } from "../../billing/offers.js";
 import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
 import {
@@ -23,6 +24,7 @@ import {
   updateClinicProfile,
   updateService,
   updateSubscriptionSelection,
+  validateOnboardingPromo,
 } from "../../operator/onboarding.js";
 
 type OperatorOnboardingRouteOptions = {
@@ -238,6 +240,29 @@ const updateSubscriptionSelectionRoute = createRoute({
   request: { params: IdParamsSchema, body: { content: { "application/json": { schema: SubscriptionSelectionSchema } } } },
   responses: { 200: { description: "Onboarding subscription selection saved", content: { "application/json": { schema: z.object({ clinic: ClinicSetupSchema }) } } } },
 });
+const PromoValidateSchema = z.object({ code: z.string().trim().min(1).max(40) });
+const PromoPreviewSchema = z.object({
+  code: z.string(),
+  program: z.string(),
+  axis: z.string(),
+  type: z.string(),
+  value: z.number(),
+  duration_kind: z.string(),
+  duration_cycles: z.number().nullable(),
+});
+const PromoValidationSchema = z.object({
+  valid: z.boolean(),
+  reason: z.string().nullable(),
+  offer: PromoPreviewSchema.nullable(),
+  eligible_packages: z.array(z.string()).nullable(),
+});
+const validateOnboardingPromoRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/onboarding/promo/validate",
+  tags: ["operator-onboarding"],
+  request: { params: IdParamsSchema, body: { content: { "application/json": { schema: PromoValidateSchema } } } },
+  responses: { 200: { description: "Live promo validation — shows exactly what the code gives before applying", content: { "application/json": { schema: PromoValidationSchema } } } },
+});
 const completeOnboardingRoute = createRoute({
   method: "post",
   path: "/operator/clinics/{clinic_id}/onboarding:complete",
@@ -389,6 +414,14 @@ function registerSubscriptionSelection(route: OpenAPIHono, options: OperatorOnbo
     }));
 
     return context.json({ clinic: clinicResponse(clinic) });
+  });
+
+  route.openapi(validateOnboardingPromoRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const result = await validateOnboardingPromo(options.db, account.user.id, params.clinic_id, payload.code);
+    return context.json(promoValidationResponse(result));
   });
 }
 

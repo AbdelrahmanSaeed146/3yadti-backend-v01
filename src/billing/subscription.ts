@@ -11,6 +11,7 @@ import { getRequestContext } from "../http/middleware/request-context.js";
 import { ApiError } from "../http/errors.js";
 import { getCreditState, type CreditState } from "./credits.js";
 import { allPlansResponse, entitlementsResponse, isPackageKey, packageRank, resolveEntitlements } from "./entitlements.js";
+import { loadActiveOffer, offerResponse, type OfferView } from "./offers.js";
 
 /* ============================================================
    Flow 9 — subscription read model + lifecycle (the subscription panel, MNY-01).
@@ -55,6 +56,8 @@ export interface SubscriptionView {
   canceledAt: Date | null;
   cardOnFile: boolean;
   credits: CreditState;
+  /** The active price-axis offer (discount / free period), or null (S3). */
+  activeOffer: OfferView | null;
 }
 
 /** Outcome of a billing mutation: the fresh panel view + any (simulated) charge. */
@@ -315,6 +318,7 @@ async function loadSubscription(tx: DbTransaction, clinicId: string): Promise<Su
   }
 
   const credits = await getCreditState(tx, clinicId);
+  const activeOffer = await loadActiveOffer(tx, clinicId);
 
   return {
     packageKey,
@@ -327,6 +331,7 @@ async function loadSubscription(tx: DbTransaction, clinicId: string): Promise<Su
     canceledAt: sub.canceledAt,
     cardOnFile: tenant.cardOnFile,
     credits,
+    activeOffer,
   };
 }
 
@@ -396,8 +401,8 @@ export function subscriptionResponse(view: SubscriptionView) {
     // The full plan catalog so the panel can render the upgrade/downgrade grid
     // (each tier's price + what it unlocks) without a second round-trip.
     available_plans: allPlansResponse(),
-    // Offers wallet lands in S3 (promo) / Wave-2; the panel renders no active
-    // offer until then.
-    active_offer: null,
+    // The active price-axis offer (S3) — a discount/free-period the panel renders
+    // inline; the full wallet is the GET /offers endpoint (My Offers — thin MVP).
+    active_offer: view.activeOffer ? offerResponse(view.activeOffer) : null,
   };
 }

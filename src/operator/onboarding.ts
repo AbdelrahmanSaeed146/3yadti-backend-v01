@@ -16,6 +16,7 @@ import {
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
 import { withPermission } from "../auth/permissions.js";
 import { assertCanAddBranch, assertCanAddDoctor, assertCountsWithinPlan } from "../billing/entitlements.js";
+import { redeemForTenant, validateForTenant, type ValidationResult } from "../billing/offers.js";
 import { ApiError } from "../http/errors.js";
 import {
   activeDoctorSpecialtyRows,
@@ -164,6 +165,22 @@ export async function updateSubscriptionSelection(db: Db, userId: string, clinic
   });
 }
 
+/**
+ * Live promo validation for onboarding step 7 — "validated live, shows exactly
+ * what it gives before applying" (P1.5). Read-only: no redemption, no state
+ * change. Gated by setup access (the wizard); the code is actually applied at
+ * go-live (completeOnboarding) or from the billing panel.
+ */
+export async function validateOnboardingPromo(db: Db, userId: string, clinicId: string, code: string): Promise<ValidationResult> {
+  return withSetupAccess(db, userId, clinicId, async (tx) => {
+    const tenantRows = await tx.select({ packageKey: tenants.packageKey }).from(tenants).where(eq(tenants.id, clinicId)).limit(1);
+    if (!tenantRows[0]) {
+      throw new ApiError(404, "not_found", "Clinic not found");
+    }
+    return validateForTenant(tx, { code, packageKey: tenantRows[0].packageKey, tenantId: clinicId });
+  });
+}
+
 export async function completeOnboarding(db: Db, userId: string, clinicId: string) {
   return withSetupAccess(db, userId, clinicId, async (tx) => {
     const counts = await setupCounts(tx);
@@ -184,6 +201,17 @@ export async function completeOnboarding(db: Db, userId: string, clinicId: strin
     await tx.update(tenants).set({ onboardingCompletedAt: new Date(), updatedAt: new Date() }).where(eq(tenants.id, clinicId));
     const tenantRows = await tx.select().from(tenants).where(eq(tenants.id, clinicId)).limit(1);
     const tenant = tenantRows[0]!;
+
+    // P1.5 step 7: the promo code chosen during setup is applied as the clinic
+    // goes live. Non-fatal — a stale/ineligible code must never block go-live;
+    // it stays on the tenant for a manual retry from the billing panel.
+    if (tenant.promoCode) {
+      try {
+        await redeemForTenant(tx, { tenantId: clinicId, userId, code: tenant.promoCode, packageKey: tenant.packageKey });
+      } catch {
+        /* swallow — onboarding completion takes precedence over the promo */
+      }
+    }
     await tx
       .insert(publicClinicSlugs)
       .values({ slug: tenant.slug, tenantId: clinicId, isListed: true })
