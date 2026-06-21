@@ -467,6 +467,65 @@ export async function deleteClosure(db: Db, userId: string, clinicId: string, cl
   return { deleted: true };
 }
 
+/* ------------------------- request execution (Flow 8) ------------------------- */
+
+// Shape of an `availability_change` request's `payload` (written by the doctor's
+// booked-date save above). The Requests inbox (Flow 8 / TM-02) replays it.
+export type AvailabilityChangeRequestPayload = {
+  kind: "day_off" | "custom_hours";
+  startDate: string;
+  endDate: string;
+  dates: string[];
+  branchIds: string[];
+  startTime: string | null;
+  endTime: string | null;
+  slotDurationMinutes: number | null;
+  reason: string | null;
+};
+
+/**
+ * Execute a doctor-raised `availability_change` request, owner/manager side
+ * (TM-02). Runs inside the caller's already-permission-checked tenant tx. It is
+ * the SAME machinery as the owner/manager inline execute path: insert the
+ * exception(s) + cancel each affected booking with one patient-touch message
+ * (opted-out patients left for a manual call). Affected bookings are
+ * RE-RESOLVED live — between raising and executing, bookings may have been
+ * cancelled or added, so the cost reflects current reality, not the stale
+ * snapshot in the payload.
+ */
+export async function executeAvailabilityChangeRequestInTx(
+  tx: DbTransaction,
+  clinicId: string,
+  executorUserId: string,
+  doctorId: string,
+  payload: AvailabilityChangeRequestPayload,
+  notify: boolean,
+): Promise<{ affected: number; cancelled: number; messaged: number; manual: number; exception_ids: string[] }> {
+  const timezone = await tenantTimezone(tx, clinicId);
+  const affected = await affectedByException(tx, {
+    doctorId,
+    branchIds: payload.branchIds,
+    timezone,
+    startDate: payload.startDate,
+    endDate: payload.endDate,
+    kind: payload.kind,
+    startTime: payload.startTime,
+    endTime: payload.endTime,
+  });
+  const exceptionInput: ExceptionInput = {
+    exceptionDate: payload.startDate,
+    endDate: payload.endDate,
+    kind: payload.kind,
+    startTime: payload.startTime,
+    endTime: payload.endTime,
+    slotDurationMinutes: payload.slotDurationMinutes,
+    reason: payload.reason,
+  };
+  const exceptionIds = await insertExceptions(tx, clinicId, doctorId, payload.branchIds, payload.dates, exceptionInput, executorUserId);
+  const summary = await cancelAffected(tx, clinicId, executorUserId, affected, notify, "doctor_day_off", "schedule.exception_execute");
+  return { affected: affected.length, exception_ids: exceptionIds, ...summary };
+}
+
 /* --------------------------------- helpers --------------------------------- */
 
 type AffectedBooking = { id: string; remindersEnabled: boolean };

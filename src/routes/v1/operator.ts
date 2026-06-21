@@ -15,6 +15,7 @@ import {
   type RemoveResolution,
   type TeamMember,
 } from "../../operator/team.js";
+import { declineRequest, executeRequest, listRequests, type OperatorRequestSummary } from "../../operator/requests.js";
 import { accountUser, membershipResponse } from "./auth.js";
 
 type OperatorRouteOptions = {
@@ -218,6 +219,66 @@ const acceptInviteRoute = createRoute({
   responses: { 200: { description: "Invite accepted", content: { "application/json": { schema: z.object({ clinic_id: z.string().uuid(), role_key: z.string() }) } } } },
 });
 
+// ---- Flow 8 S3 · requests inbox (TM-02 · M-DECLINE) ------------------------
+
+const RequestParam = ClinicIdParam.extend({ request_id: z.string().uuid() });
+
+const OperatorRequestSchema = z.object({
+  id: z.string().uuid(),
+  type: z.string(),
+  status: z.string(),
+  requested_by_user_id: z.string().uuid().nullable(),
+  requested_by_name: z.string().nullable(),
+  doctor_id: z.string().uuid().nullable(),
+  doctor_name: z.string().nullable(),
+  affected_count: z.number(),
+  reason: z.string().nullable(),
+  payload: z.record(z.unknown()),
+  resolution: z.string().nullable(),
+  resolved_by_user_id: z.string().uuid().nullable(),
+  resolved_by_name: z.string().nullable(),
+  resolved_at: z.string().nullable(),
+  last_pinged_at: z.string().nullable(),
+  created_at: z.string(),
+  is_mine: z.boolean(),
+});
+
+const ExecuteRequestSchema = z.object({ notify: z.boolean().optional() }).optional();
+const DeclineRequestSchema = z.object({ note: z.string().trim().min(1).max(500) });
+
+const ExecuteResultSchema = z.object({
+  status: z.literal("executed"),
+  request_id: z.string().uuid(),
+  affected: z.number(),
+  cancelled: z.number(),
+  messaged: z.number(),
+  manual: z.number(),
+});
+
+const listRequestsRoute = createRoute({
+  method: "get",
+  path: "/operator/clinics/{clinic_id}/requests",
+  tags: ["operator"],
+  request: { params: ClinicIdParam },
+  responses: { 200: { description: "Requests inbox (own-scoped for non-executors)", content: { "application/json": { schema: z.object({ requests: z.array(OperatorRequestSchema) }) } } } },
+});
+
+const executeRequestRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/requests/{request_id}/execute",
+  tags: ["operator"],
+  request: { params: RequestParam, body: { content: { "application/json": { schema: ExecuteRequestSchema } }, required: false } },
+  responses: { 200: { description: "Request executed through the cost machinery", content: { "application/json": { schema: ExecuteResultSchema } } } },
+});
+
+const declineRequestRoute = createRoute({
+  method: "post",
+  path: "/operator/clinics/{clinic_id}/requests/{request_id}/decline",
+  tags: ["operator"],
+  request: { params: RequestParam, body: { content: { "application/json": { schema: DeclineRequestSchema } } } },
+  responses: { 200: { description: "Request declined with a note", content: { "application/json": { schema: z.object({ status: z.literal("declined"), request_id: z.string().uuid() }) } } } },
+});
+
 export function createOperatorRoute(options: OperatorRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -305,7 +366,52 @@ export function createOperatorRoute(options: OperatorRouteOptions) {
     return context.json({ clinic_id: result.clinicId, role_key: result.roleKey });
   });
 
+  route.openapi(listRequestsRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const requests = await listRequests(options.db, account.user.id, params.clinic_id);
+    return context.json({ requests: requests.map(requestSummaryResponse) });
+  });
+
+  route.openapi(executeRequestRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const body = context.req.valid("json");
+    const result = await executeRequest(options.db, account.user.id, params.clinic_id, params.request_id, { notify: body?.notify });
+    return context.json({ status: "executed" as const, request_id: result.requestId, affected: result.affected, cancelled: result.cancelled, messaged: result.messaged, manual: result.manual });
+  });
+
+  route.openapi(declineRequestRoute, async (context) => {
+    const account = await accountOf(context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const result = await declineRequest(options.db, account.user.id, params.clinic_id, params.request_id, { note: payload.note });
+    return context.json({ status: "declined" as const, request_id: result.requestId });
+  });
+
   return route;
+}
+
+function requestSummaryResponse(r: OperatorRequestSummary) {
+  return {
+    id: r.id,
+    type: r.type,
+    status: r.status,
+    requested_by_user_id: r.requestedByUserId,
+    requested_by_name: r.requestedByName,
+    doctor_id: r.doctorId,
+    doctor_name: r.doctorName,
+    affected_count: r.affectedCount,
+    reason: r.reason,
+    payload: r.payload,
+    resolution: r.resolution,
+    resolved_by_user_id: r.resolvedByUserId,
+    resolved_by_name: r.resolvedByName,
+    resolved_at: r.resolvedAt,
+    last_pinged_at: r.lastPingedAt,
+    created_at: r.createdAt,
+    is_mine: r.isMine,
+  };
 }
 
 function teamMemberResponse(member: TeamMember) {
