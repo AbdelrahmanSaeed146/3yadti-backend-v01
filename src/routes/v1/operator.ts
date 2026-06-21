@@ -195,7 +195,9 @@ const changeRoleRoute = createRoute({
 
 const removeRoute = createRoute({
   method: "post",
-  path: "/operator/clinics/{clinic_id}/memberships/{membership_id}:remove",
+  // Sub-path (not a `:remove` colon-action): a colon directly after a path
+  // param makes Hono capture the suffix into the param, breaking uuid validation.
+  path: "/operator/clinics/{clinic_id}/memberships/{membership_id}/remove",
   tags: ["operator"],
   request: { params: MembershipParam, body: { content: { "application/json": { schema: RemoveSchema } }, required: false } },
   responses: { 200: { description: "Member removed, or resolution required (M-LEAVE-DR)", content: { "application/json": { schema: RemoveResultSchema } } } },
@@ -210,7 +212,7 @@ const listInvitesRoute = createRoute({
 
 const acceptInviteRoute = createRoute({
   method: "post",
-  path: "/operator/invites/{membership_id}:accept",
+  path: "/operator/invites/{membership_id}/accept",
   tags: ["operator"],
   request: { params: z.object({ membership_id: z.string().uuid() }) },
   responses: { 200: { description: "Invite accepted", content: { "application/json": { schema: z.object({ clinic_id: z.string().uuid(), role_key: z.string() }) } } } },
