@@ -12,6 +12,7 @@ import { createOperatorBookingsRoute } from "./operator-bookings.js";
 import { createOperatorOnboardingRoute } from "./operator-onboarding.js";
 import { createOperatorPatientsRoute } from "./operator-patients.js";
 import { createOperatorQueueRoute } from "./operator-queue.js";
+import { createOperatorReportsRoute } from "./operator-reports.js";
 import { createOperatorScheduleRoute } from "./operator-schedule.js";
 import { createOperatorTodayRoute } from "./operator-today.js";
 import { createOperatorWaitlistRoute } from "./operator-waitlist.js";
@@ -59,6 +60,7 @@ export function createV1Route(options: V1RouteOptions = {}) {
     v1Route.route("/", createOperatorScheduleRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createOperatorPatientsRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createOperatorWaitlistRoute({ db: options.db, env: options.env }));
+    v1Route.route("/", createOperatorReportsRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createPublicDiscoveryRoute({ db: options.db }));
     v1Route.route("/", createBookingRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createPatientRoute({ db: options.db, env: options.env }));
