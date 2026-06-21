@@ -100,15 +100,41 @@ export async function ensureCreditAccount(tx: DbTransaction, tenantId: string): 
   }
 
   const account = existing[0];
-  const updates: Record<string, unknown> = {};
-  if (account.monthlyAllowance !== allowance) updates.monthlyAllowance = allowance;
-  if (account.floorCredits !== floor) updates.floorCredits = floor;
-
-  // Lazy monthly reset: advance the anchor a whole month at a time until it is
-  // within the current cycle. Monthly credits reset (no roll-over), so the
-  // balance snaps back to the allowance on each elapsed cycle.
-  let anchor = account.periodAnchor;
   let balance = account.balanceCredits;
+  let anchor = account.periodAnchor;
+  const updates: Record<string, unknown> = {};
+  const ledgerRows: (typeof creditLedger.$inferInsert)[] = [];
+
+  // (1) Tier change — the stored allowance no longer matches the current tier
+  // (an upgrade/downgrade flipped `tenants.package_key`, or a canceled
+  // subscription's period-end dropped it to Free). Reconcile the live balance:
+  // preserve what's already been consumed THIS cycle, then clamp into the new
+  // tier's [floor, allowance] window. An upgrade tops the balance up by the
+  // bundle delta; a downgrade caps it (Free → 0). One `tier_change` ledger row
+  // records the movement so the wallet reconciles standalone.
+  if (account.monthlyAllowance !== allowance) {
+    const used = account.monthlyAllowance - balance; // credits consumed this cycle
+    const reconciled = Math.min(allowance, Math.max(floor, allowance - used));
+    if (reconciled !== balance) {
+      ledgerRows.push({
+        tenantId,
+        delta: reconciled - balance,
+        balanceAfter: reconciled,
+        reason: "tier_change",
+        metadata: { fromAllowance: account.monthlyAllowance, toAllowance: allowance },
+      });
+      balance = reconciled;
+    }
+    updates.monthlyAllowance = allowance;
+  }
+  if (account.floorCredits !== floor) {
+    updates.floorCredits = floor; // floor is a pure function of allowance — keep them in lockstep
+  }
+
+  // (2) Lazy monthly reset: advance the anchor a whole month at a time until it
+  // is within the current cycle. Monthly credits reset (no roll-over), so the
+  // balance snaps back to the (current tier's) allowance on each elapsed cycle.
+  const beforeReset = balance;
   let didReset = false;
   const now = new Date();
   while (now >= addMonths(anchor, 1)) {
@@ -118,21 +144,19 @@ export async function ensureCreditAccount(tx: DbTransaction, tenantId: string): 
   }
   if (didReset) {
     updates.periodAnchor = anchor;
+    ledgerRows.push({ tenantId, delta: balance - beforeReset, balanceAfter: balance, reason: "monthly_reset", metadata: { resetTo: allowance } });
+  }
+
+  if (balance !== account.balanceCredits) {
     updates.balanceCredits = balance;
   }
 
   if (Object.keys(updates).length > 0) {
     updates.updatedAt = new Date();
     await tx.update(creditAccounts).set(updates).where(eq(creditAccounts.tenantId, tenantId));
-    if (didReset) {
-      await tx.insert(creditLedger).values({
-        tenantId,
-        delta: balance - account.balanceCredits,
-        balanceAfter: balance,
-        reason: "monthly_reset",
-        metadata: { resetTo: allowance },
-      });
-    }
+  }
+  for (const row of ledgerRows) {
+    await tx.insert(creditLedger).values(row);
   }
 
   return { balanceCredits: balance, monthlyAllowance: allowance, floorCredits: floor, periodAnchor: anchor };

@@ -96,6 +96,18 @@ export function resolveEntitlements(packageKey: string | null | undefined): Enti
   return isPackageKey(packageKey) ? CATALOG[packageKey] : CATALOG.free;
 }
 
+/**
+ * Tier ordering (Free < Starter < Pro < Premium). Drives the upgrade/downgrade
+ * direction guard in Flow 9 S2: a strictly higher rank is an upgrade (instant +
+ * prorated), a strictly lower rank a downgrade (immediate). Equal rank = already
+ * on the plan.
+ */
+const PACKAGE_RANK: Record<PackageKey, number> = { free: 0, starter: 1, pro: 2, premium: 3 };
+
+export function packageRank(packageKey: string | null | undefined): number {
+  return PACKAGE_RANK[resolveEntitlements(packageKey).packageKey];
+}
+
 /** Snake_case, API-shaped entitlements for response bodies. */
 export function entitlementsResponse(packageKey: string | null | undefined) {
   const entitlements = resolveEntitlements(packageKey);
@@ -118,6 +130,11 @@ export function entitlementsResponse(packageKey: string | null | undefined) {
       max_branches: entitlements.limits.maxBranches,
     },
   };
+}
+
+/** Every tier's entitlements, low → high — the upgrade/downgrade option grid. */
+export function allPlansResponse() {
+  return PACKAGE_KEYS.map((key) => entitlementsResponse(key));
 }
 
 /**

@@ -246,6 +246,70 @@ export async function confirmPhoneChange(
   return { newPhone };
 }
 
+/* ----------------------------- hot-action OTP ------------------------------ */
+/* Flow 9 S2 (P1.8) — the owner's "5 hot actions" each demand a FRESH OTP to the
+   owner's phone, every time. Billing's two (cancel subscription · toggle
+   auto-payment) live here as a reusable step-up: a challenge bound to the
+   actor's phone AND the specific action (folded into the OTP `purpose`, so a
+   code minted for "cancel" can never confirm "auto_pay"), verified+consumed
+   right before the mutation. Delivery is simulated like every other OTP in this
+   build — the dev code (`OTP_DEV_CODE`) verifies; the real Team-number WhatsApp
+   send lands in the pre-prod hardening pass. */
+
+export const HOT_ACTIONS = ["cancel", "auto_pay"] as const;
+export type HotAction = (typeof HOT_ACTIONS)[number];
+
+function hotActionPurpose(action: HotAction): string {
+  return `operator_hot_${action}`;
+}
+
+export async function requestHotActionOtp(db: Db, env: Env, input: { phoneE164: string; action: HotAction }) {
+  if (!HOT_ACTIONS.includes(input.action)) {
+    throw new ApiError(422, "validation_error", "Unknown hot action");
+  }
+
+  const purpose = hotActionPurpose(input.action);
+  const activeChallenge = await latestActiveChallenge(db, input.phoneE164, purpose);
+  const currentTime = new Date();
+
+  if (activeChallenge?.lockedUntil && activeChallenge.lockedUntil > currentTime) {
+    throw new ApiError(429, "rate_limited", "Too many OTP attempts");
+  }
+
+  const challengeId = randomUUID();
+  const expiresAt = new Date(currentTime.getTime() + otpTtlMilliseconds);
+  const codeHash = otpHash(env.JWT_SECRET, challengeId, input.phoneE164, purpose, env.OTP_DEV_CODE);
+
+  await db.insert(otpChallenges).values({ id: challengeId, purpose, phoneE164: input.phoneE164, codeHash, expiresAt });
+
+  return {
+    challengeId,
+    expiresAt,
+    delivery: env.NODE_ENV === "production" ? { mode: "ledger" as const } : { mode: "ledger" as const, devCode: env.OTP_DEV_CODE },
+  };
+}
+
+/** Verify + consume a hot-action OTP bound to the actor's phone AND action.
+ *  Throws 401/429 on bad/expired/locked code (recordOtpFailure always throws on
+ *  mismatch). Returns nothing — the caller proceeds with the gated mutation. */
+export async function verifyHotActionOtp(
+  db: Db,
+  env: Env,
+  input: { challengeId: string; code: string; phoneE164: string; action: HotAction },
+): Promise<void> {
+  const purpose = hotActionPurpose(input.action);
+  const challenge = await challengeById(db, input.challengeId);
+  if (!challenge || challenge.purpose !== purpose || challenge.phoneE164 !== input.phoneE164) {
+    throw new ApiError(401, "unauthenticated", "Invalid OTP challenge");
+  }
+  ensureChallengeCanBeChecked(challenge);
+  const expectedHash = otpHash(env.JWT_SECRET, challenge.id, challenge.phoneE164, challenge.purpose, input.code);
+  if (challenge.codeHash !== expectedHash) {
+    await recordOtpFailure(db, challenge);
+  }
+  await db.update(otpChallenges).set({ consumedAt: new Date() }).where(eq(otpChallenges.id, challenge.id));
+}
+
 export async function requestRecoveryEmail(db: Db, env: Env, input: RequestRecoveryEmailInput) {
   if (input.surface !== "operator" || input.purpose !== "operator_recovery") {
     throw new ApiError(422, "validation_error", "Recovery email purpose does not match surface");
