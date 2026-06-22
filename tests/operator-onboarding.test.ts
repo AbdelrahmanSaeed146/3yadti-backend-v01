@@ -119,7 +119,7 @@ describeWithDb("operator onboarding flow", () => {
         },
       },
     });
-  }, 20_000);
+  });
 
   it("hides another tenant's onboarding resources from an unrelated operator", async () => {
     const response = await app.request(`/v1/operator/clinics/${tenantId}/onboarding`, {
@@ -172,7 +172,7 @@ describeWithDb("operator onboarding flow", () => {
     } finally {
       await deleteTenant(pool, capTenantId);
     }
-  }, 20_000);
+  });
 
   async function operatorToken(phoneE164: string) {
     const challengeResponse = await app.request("/v1/auth/otp/request", {

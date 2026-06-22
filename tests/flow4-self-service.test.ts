@@ -138,6 +138,12 @@ describeWithDb("Flow 4 — manage, profile, waitlist, reviews, arrival", () => {
     const cancel = await managePost(booking.manageToken, "cancel");
     expect(cancel.status).toBe(422);
     expect(cancel.body.error?.details?.[0]).toMatchObject({ reason: "cutoff_passed" });
+
+    // The cancel above is rejected, so this appointment would otherwise linger
+    // Confirmed at now()+30min on the (single) clinic doctor. Retire it so its
+    // active window can't collide with the noon-anchored check-in fixture under
+    // ex_appointments_active_range when the suite runs ~11:00–12:00 Cairo.
+    await adminExec("update appointments set state = 'CancelledByPatient' where id = $1", [booking.appointmentId]);
   });
 
   it("returns 404 for an unknown manage token", async () => {

@@ -106,7 +106,12 @@ describeWithDb("Flow 6 — bookings calendar + detail + patient-touch (S1/S2)", 
 
       await ins(appts.today, doctorAId, patients.p1, noonToday, 30, 1);
       await ins(appts.resched, doctorAId, patients.p3, `${noonToday} + interval '30 minutes'`, 30, 2);
-      await ins(appts.soon, doctorAId, patients.p2, "now() + interval '30 minutes'", 30, 3);
+      // appts.soon is a now()-relative appointment used only for doctor-agnostic
+      // tests (search-by-phone, reception cancel). It lives on doctorB — who has no
+      // appointment today — so its floating [now+30, now+60] window can never collide
+      // with doctorA's fixed noon block under ex_appointments_active_range when the
+      // suite runs ~11:00–12:00 Cairo (the two overlap on a shared doctor otherwise).
+      await ins(appts.soon, doctorBId, patients.p2, "now() + interval '30 minutes'", 30, 3);
       await ins(appts.onB, doctorBId, patients.pDep, "((now() at time zone 'Africa/Cairo')::date + 3 + time '12:00') at time zone 'Africa/Cairo'", 30, 1, "operator_manual");
       // A same-time pair 5 days out: reassigning raSrc (doctorA) → doctorB collides with raBlock.
       const noon5d = "((now() at time zone 'Africa/Cairo')::date + 5 + time '12:00') at time zone 'Africa/Cairo'";
