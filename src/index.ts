@@ -9,6 +9,7 @@ import { startBoss } from "./jobs/boss.js";
 import { setScheduler } from "./jobs/scheduler.js";
 import { registerBookingWorkers, registerSessionWorkers } from "./jobs/workers.js";
 import { createDbReadinessCheck } from "./system/readiness.js";
+import { createWhatsAppProvider } from "./whatsapp/factory.js";
 
 const env = loadEnv();
 const { db, pool } = createDb(env.DATABASE_URL, { runtimeRole: env.DATABASE_RUNTIME_ROLE });
@@ -16,7 +17,11 @@ const boss = env.NODE_ENV === "test" ? undefined : await startBoss(env.DATABASE_
 
 if (boss) {
   setScheduler(boss);
-  await registerBookingWorkers(boss, db, env);
+  // Select the WhatsApp provider once at boot. For meta this throws if credentials
+  // are incomplete (fail fast); for ledger/simulator_http it never calls out here.
+  const whatsappProvider = createWhatsAppProvider(env);
+  console.log(`whatsapp provider: ${whatsappProvider.name}`);
+  await registerBookingWorkers(boss, db, env, { whatsappProvider });
   await registerSessionWorkers(boss, db, env);
 }
 const app = createApp({

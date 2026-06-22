@@ -132,6 +132,32 @@ Rules:
 - Do not rely on serverless cron as the only worker mechanism.
 - The API process can enqueue work but should not perform long-running jobs inline.
 
+## Decision: WhatsApp Provider Abstraction (Meta-first)
+
+Outbound WhatsApp is delivered through a provider abstraction selected by
+`WHATSAPP_PROVIDER`, designed as if integrating with Meta WhatsApp Cloud API from the
+start. The standalone simulator is a Meta-compatible **dev** provider, not a special
+business integration.
+
+Reasons:
+
+- Production target is Meta Cloud API with a platform-owned number; the design must
+  switch to it via config + credentials, not a rewrite.
+- Business flows must stay provider-agnostic: they emit neutral notification intents;
+  the provider layer translates them.
+- Dev needs full message testability without touching a real provider.
+
+Rules:
+
+- Internal template keys are stable; a mapping layer (`src/whatsapp/templates.ts`)
+  resolves them to each provider's template id (simulator key, Meta template name).
+- The resolver assembles template variables from the domain — no simulator-specific
+  assumptions leak into business flows.
+- `meta` is config-gated: construction requires the credential set and never calls
+  Meta with empty creds; real sending stays disabled until explicitly approved.
+- OTP codes and provider secrets are redacted from the ledger and never logged.
+- Full details: `docs/15_WHATSAPP_PROVIDER_AND_META_READINESS.md`.
+
 ## Decision: Keep Cloudinary Optional
 
 Do not add Cloudinary integration until an MVP screen requires real file/image uploads.

@@ -39,3 +39,20 @@ npm run db:migrate
 
 Tenant-aware routes must resolve the tenant first, then run database work through the tenant transaction helper so PostgreSQL RLS receives `app.tenant_id` for that request.
 
+## WhatsApp delivery
+
+Outbound WhatsApp goes through a provider abstraction (`src/whatsapp/`) selected by
+`WHATSAPP_PROVIDER`:
+
+- `ledger` (default) — in-process simulate; offline; used by tests.
+- `simulator_http` — POST to the standalone WhatsApp Simulator (`whatsapp_simulator/`,
+  Meta-compatible dev provider). Run it locally on `:4000` and set
+  `WHATSAPP_SIMULATOR_BASE_URL`.
+- `meta` — Meta WhatsApp Cloud API: **prepared, not enabled** (no network call yet);
+  requires the `META_WHATSAPP_*` credentials.
+
+The backend is designed Meta-first — business flows emit provider-neutral notification
+intents and the provider layer translates them. Switching to Meta later is config +
+credentials, not a rewrite. Full design, the internal→Meta template map, the Meta
+setup checklist, and what's still needed: **`docs/15_WHATSAPP_PROVIDER_AND_META_READINESS.md`**.
+

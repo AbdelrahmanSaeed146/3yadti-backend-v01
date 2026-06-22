@@ -20,6 +20,7 @@ import { createOperatorWaitlistRoute } from "./operator-waitlist.js";
 import { createPatientRoute } from "./patient.js";
 import { createPublicDiscoveryRoute } from "./public-discovery.js";
 import { createWaitlistRoute } from "./waitlist.js";
+import { createWhatsAppWebhookRoute } from "./whatsapp-webhook.js";
 
 type V1RouteOptions = {
   db?: Db;
@@ -69,6 +70,7 @@ export function createV1Route(options: V1RouteOptions = {}) {
     v1Route.route("/", createManageRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createWaitlistRoute({ db: options.db, env: options.env }));
     v1Route.route("/", createArrivalRoute({ db: options.db, env: options.env }));
+    v1Route.route("/", createWhatsAppWebhookRoute({ env: options.env }));
   }
 
   return v1Route;

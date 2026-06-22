@@ -129,14 +129,18 @@ Handler:
 
 ## Notification Worker
 
+As of Slice 2 the handler delivers through the WhatsApp **provider abstraction**
+(`src/whatsapp/`), selected by `WHATSAPP_PROVIDER` (`ledger` | `simulator_http` |
+`meta`). Business flows still emit provider-neutral intents; the worker resolves each
+intent to a provider-neutral `OutboundMessage` and the provider serialises it. See
+`docs/15_WHATSAPP_PROVIDER_AND_META_READINESS.md`.
+
 Handler:
-1. Load queued `notification_messages`.
-2. Check feature/tier/credit eligibility at send time.
-3. Render template from payload.
-4. Write simulator ledger row.
-5. For paid sends, write credit ledger attempt.
-6. Mark sent or failed.
-7. On failure, create operator notification center entry.
+1. Load queued `notification_messages` (status guard = idempotency).
+2. Resolve the intent → `OutboundMessage` (template variables from the domain).
+3. `provider.send()` — transient failure retries (no debit); permanent reject marks failed.
+4. Persist `whatsapp_ledger` (provider id/status; OTP redacted).
+5. Mark sent; for paid sends (weight > 0) debit the credit wallet (`debitForSend`).
 
 Rules:
 - Fire-time validation matters; stale permission/credit/package data can block send.

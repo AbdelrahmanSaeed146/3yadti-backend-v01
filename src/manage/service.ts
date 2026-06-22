@@ -240,7 +240,13 @@ export async function rescheduleAppointment(db: Db, env: Env, rawToken: string, 
       .set({ appointmentId: newId, expiresAt: new Date(endsAt.getTime() + MANAGE_TOKEN_DAYS * 24 * 60 * 60_000) })
       .where(eq(appointmentManageTokens.appointmentId, appointmentId));
 
-    await notifyPatientTouch(tx, tenantId, { ...appointment, id: newId, startsAt, endsAt }, "appointment_rescheduled");
+    await notifyPatientTouch(tx, tenantId, { ...appointment, id: newId, startsAt, endsAt }, "appointment_rescheduled", {
+      // appointment.startsAt is still the pre-reschedule time here; `startsAt` is the
+      // new slot. rawToken is the patient's manage link (re-pointed to the new appt).
+      oldTime: appointment.startsAt.toISOString(),
+      newTime: startsAt.toISOString(),
+      manageToken: rawToken,
+    });
     // The old slot was freed — offer it to the waiting list.
     await enqueueWaitlistOffer(tenantId, appointment);
 
@@ -306,7 +312,16 @@ function assertWithinCutoff(startsAt: Date, action: "cancel" | "reschedule", cut
   }
 }
 
-async function notifyPatientTouch(tx: DbTransaction, tenantId: string, appointment: AppointmentRow, templateKey: string) {
+async function notifyPatientTouch(
+  tx: DbTransaction,
+  tenantId: string,
+  appointment: AppointmentRow,
+  templateKey: string,
+  // Slice 2 D1: extra message DATA the provider layer needs but cannot re-derive at
+  // send time (e.g. the reschedule's old/new time, which is lost once the row moves).
+  // Data-only — the cancel/reschedule business logic is unchanged.
+  extraPayload?: Record<string, unknown>,
+) {
   const tenant = await tenantRow(tx, tenantId);
   const entitlements = resolveEntitlements(tenant.packageKey);
   const phoneRows = await tx.execute(sql`
@@ -324,7 +339,7 @@ async function notifyPatientTouch(tx: DbTransaction, tenantId: string, appointme
     templateKey,
     category: "patient_touch",
     automationEnabled: entitlements.features.whatsappAutomation,
-    payload: { appointmentId: appointment.id },
+    payload: { appointmentId: appointment.id, ...extraPayload },
   });
   await enqueue(queues.notificationsWhatsapp, { tenantId, messageId: message.id });
 }

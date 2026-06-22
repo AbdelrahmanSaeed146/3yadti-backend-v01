@@ -39,7 +39,15 @@ npm run db:studio
 | `DATABASE_RUNTIME_ROLE` | yes | `app_runtime` | restricted runtime role used by API, seeds, and tests through `SET ROLE` |
 | `JWT_SECRET` | yes | dev value | must be strong in non-local envs |
 | `OTP_DEV_CODE` | yes in local/test | `123456` | fixed local OTP code |
-| `WHATSAPP_DELIVERY_MODE` | yes | `ledger` | keep `ledger` for MVP local/test |
+| `WHATSAPP_PROVIDER` | no | `ledger` | delivery provider: `ledger` \| `simulator_http` \| `meta` (supersedes `WHATSAPP_DELIVERY_MODE`) |
+| `WHATSAPP_SIMULATOR_BASE_URL` | no | `http://localhost:4000` | standalone simulator URL (used when `simulator_http`) |
+| `PUBLIC_PATIENT_BASE_URL` | no | `http://localhost:3000` | consumer-site origin for manage/accept deep links; **prod must set its real origin** |
+| `META_WHATSAPP_API_VERSION` | no | `v21.0` | Meta Cloud API version |
+| `META_WHATSAPP_PHONE_NUMBER_ID` | for `meta` | empty | sender phone number id (no real value in git) |
+| `META_WHATSAPP_BUSINESS_ACCOUNT_ID` | for `meta` | empty | WABA id |
+| `META_WHATSAPP_ACCESS_TOKEN` | for `meta` | empty | system-user token; never logged |
+| `META_WHATSAPP_WEBHOOK_VERIFY_TOKEN` | for webhook | empty | webhook GET handshake token |
+| `META_WHATSAPP_APP_SECRET` | for webhook | empty | validates `X-Hub-Signature-256` |
 | `DATABASE_POOLED_URL` | no | empty | optional Neon pooled runtime URL if hosting/concurrency needs it later |
 | `DATABASE_DIRECT_URL` | no | empty | optional Neon direct migration URL if runtime moves to pooled mode later |
 | `CLOUDINARY_CLOUD_NAME` | no | empty | optional only if MVP uploads need real media storage |
