@@ -7,6 +7,20 @@ const envSchema = z.object({
   DATABASE_RUNTIME_ROLE: z.string().min(1).default("app_runtime"),
   JWT_SECRET: z.string().min(16),
   OTP_DEV_CODE: z.string().regex(/^\d{6}$/).default("123456"),
+  // Slice 3 — the explicit dev/test OTP escape hatch. When true, the OTP verifiers
+  // ALSO accept the static OTP_DEV_CODE (alongside the real per-message code), and
+  // /auth/otp/request echoes the real generated code back in `delivery.dev_code`.
+  // The PRIMARY code is always a fresh random per-message OTP delivered through the
+  // WhatsApp provider; this flag only governs the dev conveniences. Default true so
+  // existing QA/dev/CI (the documented `123456`) keep working without config; the
+  // real-production cutover sets it false (then only the delivered code verifies and
+  // no code is ever echoed). index.ts emits a loud boot warning if it is true under
+  // NODE_ENV=production. Deliberately decoupled from NODE_ENV so the posture is
+  // explicit, not inferred.
+  OTP_ALLOW_DEV_CODE: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((value) => value === "true"),
 
   // --- WhatsApp delivery (Slice 2) ---
   // The provider that the notifications.whatsapp worker delivers through. This is

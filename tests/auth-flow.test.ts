@@ -60,8 +60,11 @@ describeWithDb("operator auth flow", () => {
     expect(requestResponse.status).toBe(201);
     const challenge = (await requestResponse.json()) as { challenge_id: string; delivery: { dev_code?: string } };
 
-    if (env.NODE_ENV !== "production") {
-      expect(challenge.delivery.dev_code).toBe(env.OTP_DEV_CODE);
+    if (env.OTP_ALLOW_DEV_CODE) {
+      // Slice 3: dev_code now echoes the REAL per-message code (a fresh random
+      // 6-digit), not the static OTP_DEV_CODE. Verifying with OTP_DEV_CODE still
+      // works below via the explicit dev-code bypass.
+      expect(challenge.delivery.dev_code).toMatch(/^\d{6}$/);
     }
 
     const verifyResponse = await app.request("/v1/auth/otp/verify", {

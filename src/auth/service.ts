@@ -7,6 +7,8 @@ import type { Db } from "../db/client.js";
 import { authSessions, clinicMemberships, emailChallenges, otpChallenges, publicClinicSlugs, tenants, userEmails, userPhones, users } from "../db/schema.js";
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
 import { ApiError } from "../http/errors.js";
+import { type SendAuthOtpDeps, generateOtpCode, sendAuthOtp } from "../whatsapp/auth-otp.js";
+import type { InternalTemplateKey } from "../whatsapp/provider.js";
 import { type AuthSurface, signSessionToken, tokenHash, verifySessionToken } from "./jwt.js";
 
 const otpTtlMilliseconds = 5 * 60 * 1000;
@@ -20,6 +22,13 @@ export type RequestOtpInput = {
   phoneE164: string;
   surface: AuthSurface;
   purpose: string;
+  /**
+   * Override the DELIVERED template (e.g. phone_change_otp / erasure_otp). The OTP
+   * `purpose` still governs replay protection (a code minted for one purpose can
+   * never verify another); this only specialises the rendered message copy.
+   * Defaults to the generic login_otp.
+   */
+  messageTemplate?: InternalTemplateKey;
 };
 
 export type VerifyOtpInput = {
@@ -49,7 +58,7 @@ export type CreateOperatorClinicInput = {
   contactPhoneE164?: string;
 };
 
-export async function requestOtp(db: Db, env: Env, input: RequestOtpInput) {
+export async function requestOtp(db: Db, env: Env, input: RequestOtpInput, deps: SendAuthOtpDeps = {}) {
   const purpose = authPurposeForSurface(input.surface);
 
   if (input.purpose !== purpose) {
@@ -65,7 +74,9 @@ export async function requestOtp(db: Db, env: Env, input: RequestOtpInput) {
 
   const challengeId = randomUUID();
   const expiresAt = new Date(currentTime.getTime() + otpTtlMilliseconds);
-  const codeHash = otpHash(env.JWT_SECRET, challengeId, input.phoneE164, purpose, env.OTP_DEV_CODE);
+  // Slice 3: a fresh random code per challenge. Only its HMAC is stored.
+  const code = generateOtpCode();
+  const codeHash = otpHash(env.JWT_SECRET, challengeId, input.phoneE164, purpose, code);
 
   await db.insert(otpChallenges).values({
     id: challengeId,
@@ -75,11 +86,11 @@ export async function requestOtp(db: Db, env: Env, input: RequestOtpInput) {
     expiresAt,
   });
 
-  return {
-    challengeId,
-    expiresAt,
-    delivery: env.NODE_ENV === "production" ? { mode: "ledger" as const } : { mode: "ledger" as const, devCode: env.OTP_DEV_CODE },
-  };
+  // Deliver the raw code ONLY through the provider (platform/auth-scoped, never billed,
+  // never persisted). Best-effort: a provider hiccup never breaks the auth request.
+  await sendAuthOtp(env, { templateKey: input.messageTemplate ?? "login_otp", recipientPhone: input.phoneE164, code, challengeId }, deps);
+
+  return { challengeId, expiresAt, delivery: otpDelivery(env, code) };
 }
 
 export async function verifyOtp(db: Db, env: Env, input: VerifyOtpInput) {
@@ -91,9 +102,7 @@ export async function verifyOtp(db: Db, env: Env, input: VerifyOtpInput) {
 
   ensureChallengeCanBeChecked(challenge);
 
-  const expectedHash = otpHash(env.JWT_SECRET, challenge.id, challenge.phoneE164, challenge.purpose, input.code);
-
-  if (challenge.codeHash !== expectedHash) {
+  if (!otpCodeMatches(env, challenge, input.code)) {
     await recordOtpFailure(db, challenge);
   }
 
@@ -140,7 +149,7 @@ async function newPhoneIsTaken(db: Db, userId: string, newPhoneE164: string): Pr
   return (rows as unknown as { rows: unknown[] }).rows.length > 0;
 }
 
-export async function requestPhoneChange(db: Db, env: Env, userId: string, newPhoneE164: string) {
+export async function requestPhoneChange(db: Db, env: Env, userId: string, newPhoneE164: string, deps: SendAuthOtpDeps = {}) {
   const currentPhone = await primaryUserPhone(db, userId);
   if (!currentPhone) {
     throw new ApiError(409, "conflict", "No phone on this account to change");
@@ -154,8 +163,8 @@ export async function requestPhoneChange(db: Db, env: Env, userId: string, newPh
     ]);
   }
 
-  const oldChallenge = await requestOtp(db, env, { phoneE164: currentPhone, surface: "patient", purpose: "patient_login" });
-  const newChallenge = await requestOtp(db, env, { phoneE164: newPhoneE164, surface: "patient", purpose: "patient_login" });
+  const oldChallenge = await requestOtp(db, env, { phoneE164: currentPhone, surface: "patient", purpose: "patient_login", messageTemplate: "phone_change_otp" }, deps);
+  const newChallenge = await requestOtp(db, env, { phoneE164: newPhoneE164, surface: "patient", purpose: "patient_login", messageTemplate: "phone_change_otp" }, deps);
 
   return {
     oldChallengeId: oldChallenge.challengeId,
@@ -173,8 +182,7 @@ async function verifyChallengeCode(db: Db, env: Env, challengeId: string, code: 
     throw new ApiError(401, "unauthenticated", "Invalid OTP challenge");
   }
   ensureChallengeCanBeChecked(challenge);
-  const expectedHash = otpHash(env.JWT_SECRET, challenge.id, challenge.phoneE164, challenge.purpose, code);
-  if (challenge.codeHash !== expectedHash) {
+  if (!otpCodeMatches(env, challenge, code)) {
     await recordOtpFailure(db, challenge);
   }
   await db.update(otpChallenges).set({ consumedAt: new Date() }).where(eq(otpChallenges.id, challenge.id));
@@ -193,8 +201,7 @@ export async function verifyOperatorOtpChallenge(db: Db, env: Env, challengeId: 
     throw new ApiError(401, "unauthenticated", "Invalid OTP challenge");
   }
   ensureChallengeCanBeChecked(challenge);
-  const expectedHash = otpHash(env.JWT_SECRET, challenge.id, challenge.phoneE164, challenge.purpose, code);
-  if (challenge.codeHash !== expectedHash) {
+  if (!otpCodeMatches(env, challenge, code)) {
     await recordOtpFailure(db, challenge);
   }
   await db.update(otpChallenges).set({ consumedAt: new Date() }).where(eq(otpChallenges.id, challenge.id));
@@ -263,7 +270,7 @@ function hotActionPurpose(action: HotAction): string {
   return `operator_hot_${action}`;
 }
 
-export async function requestHotActionOtp(db: Db, env: Env, input: { phoneE164: string; action: HotAction }) {
+export async function requestHotActionOtp(db: Db, env: Env, input: { phoneE164: string; action: HotAction }, deps: SendAuthOtpDeps = {}) {
   if (!HOT_ACTIONS.includes(input.action)) {
     throw new ApiError(422, "validation_error", "Unknown hot action");
   }
@@ -278,15 +285,14 @@ export async function requestHotActionOtp(db: Db, env: Env, input: { phoneE164: 
 
   const challengeId = randomUUID();
   const expiresAt = new Date(currentTime.getTime() + otpTtlMilliseconds);
-  const codeHash = otpHash(env.JWT_SECRET, challengeId, input.phoneE164, purpose, env.OTP_DEV_CODE);
+  const code = generateOtpCode();
+  const codeHash = otpHash(env.JWT_SECRET, challengeId, input.phoneE164, purpose, code);
 
   await db.insert(otpChallenges).values({ id: challengeId, purpose, phoneE164: input.phoneE164, codeHash, expiresAt });
 
-  return {
-    challengeId,
-    expiresAt,
-    delivery: env.NODE_ENV === "production" ? { mode: "ledger" as const } : { mode: "ledger" as const, devCode: env.OTP_DEV_CODE },
-  };
+  await sendAuthOtp(env, { templateKey: "hot_action_otp", recipientPhone: input.phoneE164, code, challengeId }, deps);
+
+  return { challengeId, expiresAt, delivery: otpDelivery(env, code) };
 }
 
 /** Verify + consume a hot-action OTP bound to the actor's phone AND action.
@@ -303,8 +309,7 @@ export async function verifyHotActionOtp(
     throw new ApiError(401, "unauthenticated", "Invalid OTP challenge");
   }
   ensureChallengeCanBeChecked(challenge);
-  const expectedHash = otpHash(env.JWT_SECRET, challenge.id, challenge.phoneE164, challenge.purpose, input.code);
-  if (challenge.codeHash !== expectedHash) {
+  if (!otpCodeMatches(env, challenge, input.code)) {
     await recordOtpFailure(db, challenge);
   }
   await db.update(otpChallenges).set({ consumedAt: new Date() }).where(eq(otpChallenges.id, challenge.id));
@@ -339,7 +344,9 @@ export async function requestRecoveryEmail(db: Db, env: Env, input: RequestRecov
     challengeId,
     email,
     expiresAt,
-    delivery: env.NODE_ENV === "production" ? { mode: "ledger" as const } : { mode: "ledger" as const, devCode: env.OTP_DEV_CODE },
+    // Recovery email stays OUT of the WhatsApp OTP path for now (no email provider):
+    // its code remains the static dev code, echoed only under the dev-code flag.
+    delivery: otpDelivery(env, env.OTP_DEV_CODE),
   };
 }
 
@@ -358,7 +365,6 @@ export async function registerOperator(db: Db, env: Env, input: RegisterOperator
   ensureChallengeCanBeChecked(phoneChallenge);
   ensureChallengeCanBeChecked(recoveryEmailChallenge);
 
-  const expectedPhoneHash = otpHash(env.JWT_SECRET, phoneChallenge.id, phoneChallenge.phoneE164, phoneChallenge.purpose, input.phoneCode);
   const expectedEmailHash = emailCodeHash(
     env.JWT_SECRET,
     recoveryEmailChallenge.id,
@@ -367,7 +373,7 @@ export async function registerOperator(db: Db, env: Env, input: RegisterOperator
     input.recoveryEmailCode,
   );
 
-  if (phoneChallenge.codeHash !== expectedPhoneHash) {
+  if (!otpCodeMatches(env, phoneChallenge, input.phoneCode)) {
     await recordOtpFailure(db, phoneChallenge);
   }
 
@@ -481,6 +487,35 @@ export function authPurposeForSurface(surface: AuthSurface) {
 
 export function otpHash(secret: string, challengeId: string, phoneE164: string, purpose: string, code: string) {
   return createHmac("sha256", secret).update(`${challengeId}:${phoneE164}:${purpose}:${code}`).digest("hex");
+}
+
+/**
+ * The OTP request response. `mode` stays "ledger" (unchanged client contract). The
+ * real generated code is echoed in `devCode` ONLY when OTP_ALLOW_DEV_CODE is on
+ * (dev/staging convenience for E2E/QA); when off (real production) no code is ever
+ * returned in the response.
+ */
+function otpDelivery(env: Env, echoCode: string): { mode: "ledger"; devCode?: string } {
+  return env.OTP_ALLOW_DEV_CODE ? { mode: "ledger", devCode: echoCode } : { mode: "ledger" };
+}
+
+/**
+ * Does the submitted code verify this challenge? The PRIMARY match is the real
+ * per-message code (its HMAC equals the stored hash). When OTP_ALLOW_DEV_CODE is on
+ * (dev/staging), the static OTP_DEV_CODE is ALSO accepted so the documented `123456`
+ * QA/dev/seed flows keep working. When off (real production), only the delivered
+ * code verifies. `code` is already normalised to 6 ASCII digits by the route.
+ */
+export function otpCodeMatches(
+  env: Env,
+  challenge: { id: string; phoneE164: string; purpose: string; codeHash: string },
+  code: string,
+): boolean {
+  const expectedHash = otpHash(env.JWT_SECRET, challenge.id, challenge.phoneE164, challenge.purpose, code);
+  if (challenge.codeHash === expectedHash) {
+    return true;
+  }
+  return env.OTP_ALLOW_DEV_CODE && code === env.OTP_DEV_CODE;
 }
 
 function emailCodeHash(secret: string, challengeId: string, email: string, purpose: string, code: string) {

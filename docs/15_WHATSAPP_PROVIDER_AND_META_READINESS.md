@@ -54,7 +54,7 @@ flow not built yet, template documented · `INTERNAL` = not a customer WhatsApp 
 
 | Internal key | Action / flow | Status | Backend trigger | →`notifications.whatsapp` | Simulator tmpl | Meta tmpl prepared | Resolver | Credit | Decision |
 |---|---|---|---|---|---|---|---|---|---|
-| `booking_otp` | Booking OTP (patient funnel) | ACTIVE | `booking/service.ts:320`→`:326` | Yes | `booking_otp` ✓ | `booking_otp` ✓ | ✓ | free (0) | wired · real per-msg code = Slice 3 |
+| `booking_otp` | Booking OTP (patient funnel) | ACTIVE | `booking/otp.ts` `requestBookingOtp`→`sendAuthOtp` | No — **sync** auth-OTP send (not queued) | `booking_otp` ✓ | `booking_otp` ✓ | n/a (built by `sendAuthOtp`) | free (0) | **Slice 3 done** — real per-msg code; no notification row |
 | `booking_confirmation` | Booking confirmed (funnel · manual · waitlist claim) | ACTIVE | `booking:479`; `bookings:853`; `waitlist/offer:259` | Yes | `booking_confirmation` ✓ | ✓ | ✓ | utility (1) | wired |
 | `appointment_cancelled` | Patient self-cancel | ACTIVE | `manage/service.ts:109`→`:344` | Yes | `appointment_cancelled` ✓ | ✓ | ✓ | utility (1) | wired |
 | `appointment_cancelled_clinic` | Operator / force-close cancel | ACTIVE | `bookings:395/432`→`:677`; `sessions:441`→`:446` | Yes | `appointment_cancelled` ✓ (shared) | ✓ | ✓ | utility (1) | wired |
@@ -63,10 +63,10 @@ flow not built yet, template documented · `INTERNAL` = not a customer WhatsApp 
 | `appointment_delayed` | Delay broadcast | ACTIVE | `queue/service.ts:613`→`:619` | Yes | `appointment_delayed` ✓ | ✓ | ✓ | utility (1) | wired |
 | `review_thanks` | Review nudge after a Seen visit | ACTIVE | `reviews/service.ts:76`→`:81` | Yes | `review_thanks` ✓ | ✓ | ✓ | utility (1) billed · Meta cat = marketing | wired |
 | `waitlist_offer` | Waitlist slot offer | ACTIVE | `waitlist/offer.ts:122`→`:127` | Yes | `waitlist_offer` ✓ | ✓ | ✓ | utility (1) | wired |
-| `login_otp` | Operator + patient phone-login OTP | **PREPARED** | `auth/service.ts:52` `requestOtp` (writes `otp_challenges` only) | No | `otp_login` ✓ | `login_otp` ✓ | ✓ | free (0) | **Slice 3** (real OTP path) + non-tenant scoping decision (see below) |
-| `phone_change_otp` | Phone-change double-OTP (patient self · operator self · operator-assisted) | **PREPARED** | `auth/service.ts:143` `requestPhoneChange`; `patients/operator-identity.ts:65` | No | `phone_change_otp` ✓ | `phone_change_otp` ✓ | ✓ | free (0) | **Slice 3** (real OTP path) |
-| `erasure_otp` | Account-erasure confirmation OTP (patient self · operator-assisted) | **PREPARED** | patient erasure (`patient.ts:317` reuses login OTP); `patients/operator-identity.ts:134` | No | `erasure_otp` ✓ | `erasure_otp` ✓ | ✓ | free (0) | **Slice 3** (real OTP path) |
-| `hot_action_otp` ⚠ | Owner hot-action step-up OTP (cancel sub · auto-pay · data export) | **PREPARED** | `auth/service.ts:266` `requestHotActionOtp`; `exports/service.ts:74` | No | `otp_login` (approx) | `hot_action_otp` ✓ (name reserved) | ✓ | free (0) | **Slice 3** · dedicated Meta template + (optionally) a dedicated simulator OTP template |
+| `login_otp` | Operator + patient phone-login OTP | ACTIVE | `auth/service.ts` `requestOtp`→`sendAuthOtp` | No — **sync** auth-OTP send | `otp_login` ✓ | `login_otp` ✓ | n/a (built by `sendAuthOtp`) | free (0) | **Slice 3 done** — real per-msg code, platform-scoped (`platform:auth`), no notification row |
+| `phone_change_otp` | Phone-change double-OTP (patient self · operator self · operator-assisted) | ACTIVE | `auth/service.ts` `requestPhoneChange`; `patients/operator-identity.ts` (`messageTemplate` override) | No — **sync** auth-OTP send | `phone_change_otp` ✓ | `phone_change_otp` ✓ | n/a | free (0) | **Slice 3 done** — real per-msg code (purpose stays `patient_login`; template is the copy) |
+| `erasure_otp` | Account-erasure confirmation OTP (patient self · operator-assisted) | ACTIVE | `patients/operator-identity.ts` `requestPatientErasureOtp` (`messageTemplate: "erasure_otp"`) | No — **sync** auth-OTP send | `erasure_otp` ✓ | `erasure_otp` ✓ | n/a | free (0) | **Slice 3 done** — dedicated erasure copy wired (purpose stays `patient_login`; cosmetic, see notes) |
+| `hot_action_otp` ⚠ | Owner hot-action step-up OTP (cancel sub · auto-pay · data export) | ACTIVE | `auth/service.ts` `requestHotActionOtp`→`sendAuthOtp`; `billing/subscription.ts`, `exports/service.ts` | No — **sync** auth-OTP send | `otp_login` (approx) | `hot_action_otp` ✓ (name reserved) | n/a | free (0) | **Slice 3 done** · dedicated Meta template + (optionally) a dedicated simulator OTP template still pending |
 | `team_invite` | Team / practitioner invite | ACTIVE | `operator/team.ts:95` `inviteMember`→`recordTeamMessage`+enqueue | Yes (paid tiers; Free → skipped) | `team_invite` ✓ (`inviteeName`,`clinicName`,`inviteUrl`) | `team_invite` ✓ | ✓ | utility (1) | **wired now** — no-token deep link to the operator clinic switcher; `inviteUrl` built from `PUBLIC_OPERATOR_BASE_URL` |
 
 ⚠ `appointment_reassigned` maps to `appointment_cancelled` in the simulator
@@ -89,27 +89,37 @@ approve before going live.
 The standalone simulator (`whatsapp_simulator/templates.js`) registers 14 templates.
 All 14 are now represented above: 9 patient-service (active) + `team_invite` (active) +
 `otp_login` (← `login_otp` & `hot_action_otp`) + `phone_change_otp` + `erasure_otp`
-(prepared) + `data_export` & `subscription_hot_action` & `platform_alert` (documented
-future / internal). **No spare/undocumented simulator template remains.** The simulator's
+(active — Slice 3 real-OTP path, delivered via `sendAuthOtp`) + `data_export` &
+`subscription_hot_action` & `platform_alert` (documented future / internal). **No spare/undocumented simulator template remains.** The simulator's
 `team_invite` template gained an `inviteeName` greeting var (required) to match the wired
 contract; the Meta `team_invite` template must declare the same three body params.
 
 ## Gaps that need Slice 3 or a product decision (do not silently defer)
 
-1. **Real per-message OTP code (Slice 3 "real OTP path").** Every OTP flow
-   (`login_otp`, `phone_change_otp`, `erasure_otp`, `hot_action_otp`, and the already-
-   wired `booking_otp`) uses the static `OTP_DEV_CODE`. The auth layer stores only a
-   `codeHash` derived from `OTP_DEV_CODE`; no real random code is generated or threaded
-   into a message payload. Sending a real code over Meta requires: generate a random
-   code, thread it into the notification payload (`payload.otpCode`), and record +
-   enqueue the auth intent. The resolver already reads `payload.otpCode` first.
-2. **Non-tenant-scoped auth messages.** Login OTP, operator/patient self phone-change,
-   and self-erasure run **pre-auth / without `app.tenant_id`**, but
-   `notification_messages.tenant_id` is `NOT NULL`. Recording these as notification
-   intents needs an architecture decision: a platform/auth tenant, a nullable
-   `tenant_id`, or a separate auth-message path. (Operator-assisted phone-change/erasure
-   and hot actions DO have the clinic at the call site — those can record once
-   `requestOtp`/`requestHotActionOtp` thread the tenant + enqueue.)
+1. **Real per-message OTP code — RESOLVED (Slice 3, 2026-06-22).** Every OTP flow
+   (`login_otp`, `phone_change_otp`, `erasure_otp`, `hot_action_otp`, `booking_otp`) now
+   generates a fresh **cryptographically-random 6-digit code** per challenge
+   (`generateOtpCode`, `crypto.randomInt`). `otp_challenges` stores **only the HMAC**
+   (`otpHash`); the raw code is delivered **synchronously** through the provider
+   abstraction by `sendAuthOtp` (`src/whatsapp/auth-otp.ts`) and is never persisted.
+   Dev/test fallback is a single explicit switch, **`OTP_ALLOW_DEV_CODE`** (default
+   `true`): when on, the verifiers also accept the static `OTP_DEV_CODE` and
+   `/auth/otp/request` echoes the **real** code in `delivery.dev_code`; when off
+   (real-prod cutover) only the delivered code verifies and nothing is echoed. `index.ts`
+   warns loudly if it is `true` under `NODE_ENV=production`.
+2. **Non-tenant-scoped auth messages — RESOLVED (Slice 3).** Auth OTP deliberately does
+   **NOT** go through `notification_messages`/the `notifications.whatsapp` queue (which is
+   `tenant_id NOT NULL` and would require persisting the plaintext for the worker).
+   `sendAuthOtp` builds the `OutboundMessage` in memory with `tenantId = clinicId =
+   "platform:auth"` (a provider-side label, **never** a DB tenant row), `creditCost = 0`,
+   `isOtp = true`, and calls `provider.send()` directly. No clinic wallet is ever touched;
+   no `whatsapp_ledger` row is written for auth OTP. `otp_challenges` is the audit trail.
+   This is the clean platform/auth path — not a fake-tenant hack. **Note (erasure copy):**
+   operator-assisted phone-change/erasure still mint a `patient_login`-**purpose** challenge
+   (replay protection unchanged) and only override the *delivered template* via
+   `messageTemplate` (`phone_change_otp` / `erasure_otp`). Specialising the copy is purely
+   cosmetic and safe — it required no new OTP purpose, no migration, and no
+   product/security decision.
 3. **Team invite delivery — RESOLVED (wired).** `inviteMember` now records + enqueues a
    `team_invite` WhatsApp on every invite, scoped to the inviting clinic. Decisions taken
    (Ahmed, 2026-06-22): **(a) no-token deep link** — `inviteUrl` points at the operator
@@ -149,7 +159,11 @@ simulator and never double-bills.
 ## Secret hygiene
 
 - OTP codes are redacted from the ledger `body` and stored `provider_payload`
-  (`src/whatsapp/redact.ts`), and never logged.
+  (`src/whatsapp/redact.ts`), and never logged. Auth OTP (Slice 3) never reaches the
+  ledger or `notification_messages` at all — the raw code lives only in the in-memory
+  `OutboundMessage` and the simulator inbox; `sendAuthOtp` logs only a redacted
+  one-liner (`describeForLog`) on failure, never the code, the rendered body, or the
+  provider error detail. `otp_challenges` stores the HMAC only.
 - Meta access token / app secret live only in env, never in git, never in a logged
   request object (`buildMetaGraphRequest` omits the Authorization header).
 
@@ -189,10 +203,14 @@ simulator and never double-bills.
   `buildMetaGraphRequest`).
 - Webhook status application: map delivery/read statuses to `whatsapp_ledger` by
   `provider_message_id` (the GET/POST stubs exist, inert unless `meta`).
-- **Wiring the PREPARED auth templates to actually enqueue** — the Slice 3 "real OTP
-  path" (login / phone-change / erasure / hot-action OTP). Contracts (map + resolver)
-  are ready; see the matrix + the "Gaps that need Slice 3 or a product decision" section
-  above. (`team_invite` is no longer pending — it is wired; see the matrix.)
+- **Auth OTP real-send path — DONE (Slice 3).** Login / phone-change / erasure /
+  hot-action / booking OTP all generate a real per-message code and deliver it through
+  `sendAuthOtp` (the same provider abstraction). Remaining for real production: (a) set
+  `OTP_ALLOW_DEV_CODE=false` at the prod cutover; (b) harden the **synchronous** auth-OTP
+  send for Meta — today a provider failure is logged-and-swallowed (best-effort, dev/
+  staging), but under real Meta a delivery failure should surface to the caller / allow a
+  resend so the user isn't left without a code. (`team_invite` was wired earlier; see the
+  matrix.)
 
 ## Webhook stubs (inert unless `meta`)
 `GET /v1/webhooks/whatsapp` — Meta verification handshake.

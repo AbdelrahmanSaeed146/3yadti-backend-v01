@@ -306,6 +306,11 @@ export async function requestSessionOtp(db: Db, env: Env, sessionId: string, tok
     throw new ApiError(422, "validation_error", "Add your phone number first", [{ field: "phone", reason: "required" }]);
   }
 
+  // Slice 3: requestBookingOtp generates the real per-message code and delivers it
+  // through the provider synchronously (platform/auth-scoped, never billed, never
+  // persisted). It deliberately does NOT create a notification_messages/queue row —
+  // that would force the clinic tenant and persist the plaintext code. otp_challenges
+  // is the audit trail.
   const challenge = await requestBookingOtp(db, env, session.phoneE164);
 
   await runWithTenant(db, tenantId, async (tx) => {
@@ -313,17 +318,6 @@ export async function requestSessionOtp(db: Db, env: Env, sessionId: string, tok
       .update(bookingSessions)
       .set({ otpChallengeId: challenge.challengeId, status: "otp_pending", updatedAt: new Date() })
       .where(eq(bookingSessions.id, sessionId));
-
-    const message = await recordPatientMessage(tx, {
-      tenantId,
-      recipientPhone: session.phoneE164!,
-      templateKey: "booking_otp",
-      category: "otp",
-      automationEnabled: true,
-      payload: { challengeId: challenge.challengeId },
-    });
-
-    await enqueue(queues.notificationsWhatsapp, { tenantId, messageId: message.id });
   });
 
   return challenge;

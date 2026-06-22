@@ -2,24 +2,29 @@ import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
 
-import { ensureChallengeCanBeChecked, latestActiveChallenge, otpHash, recordOtpFailure } from "../auth/service.js";
+import { ensureChallengeCanBeChecked, latestActiveChallenge, otpCodeMatches, otpHash, recordOtpFailure } from "../auth/service.js";
 import type { Env } from "../config/env.js";
 import type { Db } from "../db/client.js";
 import { otpChallenges } from "../db/schema.js";
 import { ApiError } from "../http/errors.js";
+import { type SendAuthOtpDeps, generateOtpCode, sendAuthOtp } from "../whatsapp/auth-otp.js";
 
 /**
  * Booking-funnel OTP. Reuses the global otp_challenges table + the same HMAC and
  * rate-limit/lockout machinery as operator login (5 attempts / 5 min, 1-hour
- * lockout after 3 cycles, dev code 123456), under a distinct `booking` purpose so
- * a booking code can never be replayed as a login and vice versa. Weight 0,
- * always free, every tier.
+ * lockout after 3 cycles), under a distinct `booking` purpose so a booking code can
+ * never be replayed as a login and vice versa. Weight 0, always free, every tier.
+ *
+ * Slice 3: a fresh random code is generated per challenge and delivered through the
+ * WhatsApp provider via the platform/auth-scoped sendAuthOtp path — NOT through
+ * notification_messages/the queue (which would force a clinic tenant and persist the
+ * plaintext). Only the HMAC is stored; the raw code never lands in any DB row or log.
  */
 
 const BOOKING_OTP_PURPOSE = "booking";
 const otpTtlMilliseconds = 5 * 60 * 1000;
 
-export async function requestBookingOtp(db: Db, env: Env, phoneE164: string) {
+export async function requestBookingOtp(db: Db, env: Env, phoneE164: string, deps: SendAuthOtpDeps = {}) {
   const active = await latestActiveChallenge(db, phoneE164, BOOKING_OTP_PURPOSE);
   const now = new Date();
 
@@ -29,14 +34,17 @@ export async function requestBookingOtp(db: Db, env: Env, phoneE164: string) {
 
   const challengeId = randomUUID();
   const expiresAt = new Date(now.getTime() + otpTtlMilliseconds);
-  const codeHash = otpHash(env.JWT_SECRET, challengeId, phoneE164, BOOKING_OTP_PURPOSE, env.OTP_DEV_CODE);
+  const code = generateOtpCode();
+  const codeHash = otpHash(env.JWT_SECRET, challengeId, phoneE164, BOOKING_OTP_PURPOSE, code);
 
   await db.insert(otpChallenges).values({ id: challengeId, purpose: BOOKING_OTP_PURPOSE, phoneE164, codeHash, expiresAt });
+
+  await sendAuthOtp(env, { templateKey: "booking_otp", recipientPhone: phoneE164, code, challengeId }, deps);
 
   return {
     challengeId,
     expiresAt,
-    delivery: env.NODE_ENV === "production" ? { mode: "ledger" as const } : { mode: "ledger" as const, devCode: env.OTP_DEV_CODE },
+    delivery: env.OTP_ALLOW_DEV_CODE ? { mode: "ledger" as const, devCode: code } : { mode: "ledger" as const },
   };
 }
 
@@ -50,9 +58,7 @@ export async function verifyBookingOtp(db: Db, env: Env, challengeId: string, co
 
   ensureChallengeCanBeChecked(challenge);
 
-  const expectedHash = otpHash(env.JWT_SECRET, challenge.id, challenge.phoneE164, challenge.purpose, code);
-
-  if (challenge.codeHash !== expectedHash) {
+  if (!otpCodeMatches(env, challenge, code)) {
     await recordOtpFailure(db, challenge);
   }
 

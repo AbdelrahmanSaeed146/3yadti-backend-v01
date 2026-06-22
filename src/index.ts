@@ -12,6 +12,11 @@ import { createDbReadinessCheck } from "./system/readiness.js";
 import { createWhatsAppProvider } from "./whatsapp/factory.js";
 
 const env = loadEnv();
+if (env.NODE_ENV === "production" && env.OTP_ALLOW_DEV_CODE) {
+  console.warn(
+    "[SECURITY] OTP_ALLOW_DEV_CODE=true under NODE_ENV=production — the static dev OTP code is accepted and the real code is echoed in API responses. This is the dev/staging posture; set OTP_ALLOW_DEV_CODE=false for real production.",
+  );
+}
 const { db, pool } = createDb(env.DATABASE_URL, { runtimeRole: env.DATABASE_RUNTIME_ROLE });
 const boss = env.NODE_ENV === "test" ? undefined : await startBoss(env.DATABASE_URL);
 

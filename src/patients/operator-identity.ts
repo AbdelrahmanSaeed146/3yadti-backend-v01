@@ -62,7 +62,10 @@ export async function requestPatientPhoneChangeOtp(
     }
   });
 
-  const challenge = await requestOtp(db, env, { phoneE164: target, surface: "patient", purpose: "patient_login" });
+  // Purpose stays patient_login (replay protection unchanged); only the delivered
+  // message copy is specialised to the phone-change template. The OTP goes to the
+  // PATIENT's phone — the operator triggers it, the patient reads it back.
+  const challenge = await requestOtp(db, env, { phoneE164: target, surface: "patient", purpose: "patient_login", messageTemplate: "phone_change_otp" });
   return { challenge_id: challenge.challengeId, expires_at: challenge.expiresAt.toISOString(), delivery: challenge.delivery };
 }
 
@@ -131,7 +134,11 @@ export async function requestPatientErasureOtp(
     return p;
   });
 
-  const challenge = await requestOtp(db, env, { phoneE164: phone, surface: "patient", purpose: "patient_login" });
+  // Purpose stays patient_login (replay protection unchanged); only the delivered
+  // copy is specialised to the erasure-confirmation template. This wires the existing
+  // erasure_otp template (kept in sync across the simulator + Meta map) without a
+  // distinct OTP purpose — a purely cosmetic, safe specialisation.
+  const challenge = await requestOtp(db, env, { phoneE164: phone, surface: "patient", purpose: "patient_login", messageTemplate: "erasure_otp" });
   return { challenge_id: challenge.challengeId, expires_at: challenge.expiresAt.toISOString(), delivery: challenge.delivery };
 }
 
