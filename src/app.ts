@@ -21,14 +21,28 @@ export type AppOptions = {
 export function createApp(options: AppOptions = {}) {
   const app = new OpenAPIHono();
 
+  // Browser origins allowed to call the API. Server-side SSR fetches aren't subject
+  // to CORS; the consumer client-side booking funnel and the operator PWA are. The
+  // deployed app origins are taken from the SAME env vars that build the patient /
+  // operator deep links, so the allowlist never drifts from the real frontend URLs
+  // (set PUBLIC_PATIENT_BASE_URL / PUBLIC_OPERATOR_BASE_URL per environment). localhost
+  // covers dev (operator 3000 / consumer 3001).
+  const allowedOrigins = [
+    ...new Set(
+      [
+        "http://localhost:3000",
+        "http://localhost:3001",
+        options.env?.PUBLIC_PATIENT_BASE_URL,
+        options.env?.PUBLIC_OPERATOR_BASE_URL,
+      ].filter((origin): origin is string => Boolean(origin)),
+    ),
+  ];
+
   app.use("*", secureHeaders());
   app.use(
     "*",
     cors({
-      // localhost: operator (3000) + consumer (3001) dev. The deployed consumer app
-      // (Vercel) needs its origin allowlisted so the client-side booking funnel can
-      // call the backend in a browser (server-side SSR fetches aren't subject to CORS).
-      origin: ["http://localhost:3000", "http://localhost:3001", "https://frontend3yadti.vercel.app"],
+      origin: allowedOrigins,
       allowHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Tenant-Id", "X-Request-Id"],
       allowMethods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
       credentials: true,
