@@ -31,6 +31,13 @@ const envSchema = z.object({
   // Dev default only — production MUST set its real origin (e.g. https://3yadti.com).
   PUBLIC_PATIENT_BASE_URL: z.string().url().default("http://localhost:3000"),
 
+  // Public OPERATOR-app origin used to build staff-facing deep links — today the
+  // team-invite link (the invitee opens the operator clinic switcher, logs in with
+  // phone+OTP, and accepts the pending-invitation card — OPR-02). Kept distinct
+  // from the patient origin because the operator app is a separate subdomain.
+  // Dev default only — production MUST set its real origin (e.g. https://app.3yadti.com).
+  PUBLIC_OPERATOR_BASE_URL: z.string().url().default("http://localhost:3001"),
+
   // --- Meta WhatsApp Cloud API readiness (Slice 2 prepares; does not call) ---
   // All optional so the app boots without them. assertMetaConfig() (src/whatsapp/
   // meta-config.ts) is the single gate that requires the credential set, and it is

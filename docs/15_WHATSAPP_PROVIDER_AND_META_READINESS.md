@@ -67,7 +67,7 @@ flow not built yet, template documented · `INTERNAL` = not a customer WhatsApp 
 | `phone_change_otp` | Phone-change double-OTP (patient self · operator self · operator-assisted) | **PREPARED** | `auth/service.ts:143` `requestPhoneChange`; `patients/operator-identity.ts:65` | No | `phone_change_otp` ✓ | `phone_change_otp` ✓ | ✓ | free (0) | **Slice 3** (real OTP path) |
 | `erasure_otp` | Account-erasure confirmation OTP (patient self · operator-assisted) | **PREPARED** | patient erasure (`patient.ts:317` reuses login OTP); `patients/operator-identity.ts:134` | No | `erasure_otp` ✓ | `erasure_otp` ✓ | ✓ | free (0) | **Slice 3** (real OTP path) |
 | `hot_action_otp` ⚠ | Owner hot-action step-up OTP (cancel sub · auto-pay · data export) | **PREPARED** | `auth/service.ts:266` `requestHotActionOtp`; `exports/service.ts:74` | No | `otp_login` (approx) | `hot_action_otp` ✓ (name reserved) | ✓ | free (0) | **Slice 3** · dedicated Meta template + (optionally) a dedicated simulator OTP template |
-| `team_invite` | Team / practitioner invite | **PREPARED** | `operator/team.ts:95` `inviteMember` (creates account; sends nothing) | No | `team_invite` ✓ | `team_invite` ✓ | ✓ | team/utility (1) intended | **NEEDS PRODUCT DECISION** (see below) |
+| `team_invite` | Team / practitioner invite | ACTIVE | `operator/team.ts:95` `inviteMember`→`recordTeamMessage`+enqueue | Yes (paid tiers; Free → skipped) | `team_invite` ✓ (`inviteeName`,`clinicName`,`inviteUrl`) | `team_invite` ✓ | ✓ | utility (1) | **wired now** — no-token deep link to the operator clinic switcher; `inviteUrl` built from `PUBLIC_OPERATOR_BASE_URL` |
 
 ⚠ `appointment_reassigned` maps to `appointment_cancelled` in the simulator
 (approximate); ⚠ `hot_action_otp` reuses the generic `otp_login` simulator code
@@ -87,10 +87,12 @@ approve before going live.
 ### Every simulator template is accounted for
 
 The standalone simulator (`whatsapp_simulator/templates.js`) registers 14 templates.
-All 14 are now represented above: 9 patient-service (active) + `otp_login` (←
-`login_otp` & `hot_action_otp`) + `phone_change_otp` + `erasure_otp` + `team_invite`
+All 14 are now represented above: 9 patient-service (active) + `team_invite` (active) +
+`otp_login` (← `login_otp` & `hot_action_otp`) + `phone_change_otp` + `erasure_otp`
 (prepared) + `data_export` & `subscription_hot_action` & `platform_alert` (documented
-future / internal). **No spare/undocumented simulator template remains.**
+future / internal). **No spare/undocumented simulator template remains.** The simulator's
+`team_invite` template gained an `inviteeName` greeting var (required) to match the wired
+contract; the Meta `team_invite` template must declare the same three body params.
 
 ## Gaps that need Slice 3 or a product decision (do not silently defer)
 
@@ -108,14 +110,17 @@ future / internal). **No spare/undocumented simulator template remains.**
    `tenant_id`, or a separate auth-message path. (Operator-assisted phone-change/erasure
    and hot actions DO have the clinic at the call site — those can record once
    `requestOtp`/`requestHotActionOtp` thread the tenant + enqueue.)
-3. **Team invite delivery (product decision).** `inviteMember` creates a loginable
-   account + an `invited` membership but sends nothing out-of-band; the invitee logs in
-   to see the pending invite (`listMyPendingInvites`). No invite token/URL is stored.
-   Wiring an outbound WhatsApp invite needs: (a) an **operator-app base URL** env (e.g.
-   `PUBLIC_OPERATOR_BASE_URL` — none exists; only `PUBLIC_PATIENT_BASE_URL`), (b) the
-   **team-ledger credit** behavior for team-thread messages, and (c) confirmation that
-   invites should be delivered out-of-band at all vs. login-to-see. The `team_invite`
-   contract (clinicName + inviteUrl) is ready for when this is decided.
+3. **Team invite delivery — RESOLVED (wired).** `inviteMember` now records + enqueues a
+   `team_invite` WhatsApp on every invite, scoped to the inviting clinic. Decisions taken
+   (Ahmed, 2026-06-22): **(a) no-token deep link** — `inviteUrl` points at the operator
+   clinic switcher (`PUBLIC_OPERATOR_BASE_URL` + `/clinics`); the invitee logs in with
+   phone+OTP and accepts the pending-invitation card (OPR-02). Security is phone+OTP, not
+   a capability token, so no migration was needed. **(b) credit** = utility weight 1 on a
+   new `team` thread, gated by the WhatsApp-automation paywall (Free → `skipped`; login
+   stays the universal fallback). **(c)** invites are delivered out-of-band on paid tiers.
+   Deferred to its own slice (not this WhatsApp work): the **global doctor-profile**
+   refactor (one shared name/specialty/bio across clinics with edit-propagation +
+   prefill of existing doctors) — the multi-clinic *membership* model already works.
 4. **Founder/platform alert channel (product decision).** `platform.data_export` is an
    internal ledger row with a sentinel recipient. Decide whether founder alerts go out
    as WhatsApp (to a founder number) or render on the unbuilt `admin.rezrv.com` surface.
@@ -184,10 +189,10 @@ simulator and never double-bills.
   `buildMetaGraphRequest`).
 - Webhook status application: map delivery/read statuses to `whatsapp_ledger` by
   `provider_message_id` (the GET/POST stubs exist, inert unless `meta`).
-- **Wiring the PREPARED auth/account/team templates to actually enqueue** — the
-  Slice 3 "real OTP path" (login / phone-change / erasure / hot-action OTP) and the
-  team-invite product decision. Contracts (map + resolver) are ready; see the matrix
-  + the "Gaps that need Slice 3 or a product decision" section above.
+- **Wiring the PREPARED auth templates to actually enqueue** — the Slice 3 "real OTP
+  path" (login / phone-change / erasure / hot-action OTP). Contracts (map + resolver)
+  are ready; see the matrix + the "Gaps that need Slice 3 or a product decision" section
+  above. (`team_invite` is no longer pending — it is wired; see the matrix.)
 
 ## Webhook stubs (inert unless `meta`)
 `GET /v1/webhooks/whatsapp` — Meta verification handshake.

@@ -42,14 +42,14 @@ describeWithDb("Flow 8 — team management (S2)", () => {
     }
   }
 
-  async function provisionClinic() {
+  async function provisionClinic(packageKey: "free" | "pro" = "pro") {
     const tenantId = randomUUID();
     const branchId = randomUUID();
     const serviceId = randomUUID();
     const patientId = randomUUID();
     tenantIds.push(tenantId);
     await withTenantTx(tenantId, async (c) => {
-      await c.query("insert into tenants (id, slug, display_name, package_key) values ($1, $2, 'F8 Team', 'pro')", [tenantId, `f8s2-${tenantId.slice(0, 8)}`]);
+      await c.query("insert into tenants (id, slug, display_name, package_key) values ($1, $2, 'F8 Team', $3)", [tenantId, `f8s2-${tenantId.slice(0, 8)}`, packageKey]);
       for (const role of ["owner", "manager", "reception", "doctor"] as const) {
         await c.query("insert into clinic_memberships (tenant_id, user_id, role_key, status) values ($1, $2, $3, 'active')", [tenantId, users[role], role]);
       }
@@ -119,6 +119,38 @@ describeWithDb("Flow 8 — team management (S2)", () => {
 
     await expect(inviteMember(db, users.manager, tenantId, { name: "X", phoneE164: nextPhone(), roleKey: "reception" })).rejects.toMatchObject({ status: 403 });
     await expect(inviteMember(db, users.doctor, tenantId, { name: "Y", phoneE164: nextPhone(), roleKey: "reception" })).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("invite: records + enqueues a team_invite WhatsApp scoped to the inviting clinic (Pro queued, Free skipped)", async () => {
+    // Pro tier → WhatsApp automation on → the invite message is queued for delivery.
+    const pro = await provisionClinic("pro");
+    const proPhone = nextPhone();
+    await inviteMember(db, users.owner, pro.tenantId, { name: "Dr WA", phoneE164: proPhone, roleKey: "doctor" });
+    const proMsg = await withTenantTx(pro.tenantId, (c) =>
+      c.query(
+        "select template_key, category, thread, status, recipient_phone, credit_weight, payload from notification_messages where tenant_id = $1 and template_key = 'team_invite' order by created_at desc limit 1",
+        [pro.tenantId],
+      ),
+    );
+    expect(proMsg.rows.length).toBe(1);
+    expect(proMsg.rows[0].status).toBe("queued");
+    expect(proMsg.rows[0].category).toBe("team");
+    expect(proMsg.rows[0].thread).toBe("team");
+    expect(proMsg.rows[0].recipient_phone).toBe(proPhone);
+    expect(proMsg.rows[0].credit_weight).toBe(1);
+    expect(proMsg.rows[0].payload.inviteeName).toBe("Dr WA");
+
+    // Free tier → automation off → the message is recorded but 'skipped' (the
+    // invitee still joins via login + the pending-invitation card — OPR-02).
+    const free = await provisionClinic("free");
+    const freePhone = nextPhone();
+    await inviteMember(db, users.owner, free.tenantId, { name: "Dr Free", phoneE164: freePhone, roleKey: "doctor" });
+    const freeMsg = await withTenantTx(free.tenantId, (c) =>
+      c.query("select status, credit_cost from notification_messages where tenant_id = $1 and template_key = 'team_invite' limit 1", [free.tenantId]),
+    );
+    expect(freeMsg.rows.length).toBe(1);
+    expect(freeMsg.rows[0].status).toBe("skipped");
+    expect(freeMsg.rows[0].credit_cost).toBe(0);
   });
 
   it("invite: can't invite an owner; re-inviting an active member is a 409", async () => {

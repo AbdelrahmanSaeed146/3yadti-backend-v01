@@ -130,6 +130,7 @@ export async function buildOutboundMessage(tx: DbTransaction, env: Env, row: Not
   const fallbackTime = locale === "en" ? "soon" : "قريبًا";
   const fallbackPatient = locale === "en" ? "there" : "عميلنا";
   const fallbackClinic = locale === "en" ? "the clinic" : "العيادة";
+  const fallbackInvitee = locale === "en" ? "there" : "زميلنا";
 
   const key = row.templateKey as InternalTemplateKey;
   const variables: Record<string, string> = {};
@@ -194,12 +195,15 @@ export async function buildOutboundMessage(tx: DbTransaction, env: Env, row: Not
       break;
     }
     case "team_invite": {
-      // Team/practitioner invite. clinicName from the tenant; inviteUrl from the
-      // intent payload (the wiring slice supplies it — see docs/15), falling back
-      // to the patient base URL as a placeholder until the operator-app base URL
-      // is configured.
+      // Team/practitioner invite (WIRED — enqueued by operator/team.ts inviteMember).
+      // clinicName from the inviting tenant; inviteeName from the intent payload
+      // (the owner-entered name) for a personalized greeting; inviteUrl is the
+      // no-token deep link to the OPERATOR clinic switcher — the invitee logs in
+      // with phone+OTP and accepts the pending-invitation card (OPR-02). The link
+      // origin is env-based (PUBLIC_OPERATOR_BASE_URL), never the patient origin.
       variables.clinicName = tenantRows[0]?.displayName ?? fallbackClinic;
-      variables.inviteUrl = str(row.payload.inviteUrl) ?? env.PUBLIC_PATIENT_BASE_URL;
+      variables.inviteeName = str(row.payload.inviteeName) ?? fallbackInvitee;
+      variables.inviteUrl = str(row.payload.inviteUrl) ?? `${env.PUBLIC_OPERATOR_BASE_URL.replace(/\/+$/, "")}/clinics`;
       break;
     }
     default: {

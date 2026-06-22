@@ -223,7 +223,7 @@ describe("Meta provider — prepared, not enabled (no network)", () => {
       metaTemplateName: "team_invite",
       isOtp: false,
       category: "utility",
-      requiredVars: ["clinicName", "inviteUrl"],
+      requiredVars: ["inviteeName", "clinicName", "inviteUrl"],
     });
   });
 

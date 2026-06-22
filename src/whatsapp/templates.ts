@@ -160,18 +160,20 @@ export const TEMPLATE_MAP: Record<InternalTemplateKey, ProviderTemplateMapping> 
     requiredVars: ["otpCode"],
     approximate: true,
   },
-  // Team/practitioner invite. The invite flow (operator/team.ts inviteMember)
-  // exists and creates a loginable account, but sends NOTHING out-of-band today
-  // (the invitee logs in to see the pending invite). Wiring an outbound WhatsApp
-  // invite needs a product decision (operator-app base URL for inviteUrl +
-  // team-ledger credit behavior) — see docs/15. Contract prepared.
+  // Team/practitioner invite — WIRED. operator/team.ts inviteMember now records +
+  // enqueues this on every invite (scoped to the inviting clinic). `inviteUrl` is a
+  // no-token deep link to the operator clinic switcher (PUBLIC_OPERATOR_BASE_URL);
+  // the invitee logs in with phone+OTP and accepts the pending-invitation card
+  // (OPR-02). `inviteeName` personalizes the greeting. Utility-weight (1), gated by
+  // the WhatsApp-automation paywall (Free → skipped, login is the fallback). See
+  // docs/15. The Meta `team_invite` template must declare the same 3 body params.
   team_invite: {
     simulatorKey: "team_invite",
     metaTemplateName: "team_invite",
     metaLanguage: "ar",
     isOtp: false,
     category: "utility",
-    requiredVars: ["clinicName", "inviteUrl"],
+    requiredVars: ["inviteeName", "clinicName", "inviteUrl"],
   },
 };
 

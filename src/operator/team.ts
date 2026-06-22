@@ -1,12 +1,16 @@
 import { and, eq, gte, ne, notInArray, sql } from "drizzle-orm";
 
 import type { Db } from "../db/client.js";
-import { appointments, appointmentStateEvents, clinicMemberships, doctors, userPhones, users } from "../db/schema.js";
+import { appointments, appointmentStateEvents, clinicMemberships, doctors, tenants, userPhones, users } from "../db/schema.js";
 import { type DbTransaction, runWithTenant, runWithUser } from "../db/tenant.js";
 import { requirePermission, withPermission } from "../auth/permissions.js";
 import { writeAuditLog } from "../audit/service.js";
 import { ensureUserByPhoneInTransaction } from "../auth/service.js";
 import { cancelAppointmentInTx } from "../bookings/service.js";
+import { resolveEntitlements } from "../billing/entitlements.js";
+import { recordTeamMessage } from "../notifications/service.js";
+import { enqueue } from "../jobs/scheduler.js";
+import { queues } from "../jobs/queues.js";
 import { getRequestContext } from "../http/middleware/request-context.js";
 import { ApiError } from "../http/errors.js";
 
@@ -130,8 +134,26 @@ export async function inviteMember(db: Db, userId: string, clinicId: string, inp
       targetType: "clinic_membership",
       targetId: membershipId,
       requestId: requestId(),
-      metadata: { roleKey: input.roleKey, inviteeUserId: invitee.id, channel: "whatsapp_team_simulated" },
+      metadata: { roleKey: input.roleKey, inviteeUserId: invitee.id, channel: "whatsapp_team" },
     });
+
+    // Outbound WhatsApp invite (real send through the provider layer). No-token deep
+    // link to the operator clinic switcher; the invitee logs in with phone+OTP and
+    // accepts the pending-invitation card (OPR-02). Scoped to the inviting clinic for
+    // audit/credit; gated by the WhatsApp-automation paywall (on Free it is skipped —
+    // login stays the universal fallback). Reaches here on a fresh invite or a
+    // re-invite of a previously-disabled member; an already-live member 409s above,
+    // so there is no duplicate send.
+    const clinicRow = await tx.select({ packageKey: tenants.packageKey }).from(tenants).where(eq(tenants.id, clinicId)).limit(1);
+    const entitlements = resolveEntitlements(clinicRow[0]?.packageKey ?? "free");
+    const inviteMessage = await recordTeamMessage(tx, {
+      tenantId: clinicId,
+      recipientPhone: input.phoneE164,
+      templateKey: "team_invite",
+      automationEnabled: entitlements.features.whatsappAutomation,
+      payload: { inviteeName: input.name.trim() || input.phoneE164, roleKey: input.roleKey },
+    });
+    await enqueue(queues.notificationsWhatsapp, { tenantId: clinicId, messageId: inviteMessage.id });
 
     const doctorRow = await tx
       .select({ id: doctors.id })

@@ -38,6 +38,52 @@ export function creditWeightFor(templateKey: string, category: PatientMessageCat
   return 1;
 }
 
+export type TeamMessageInput = {
+  /** The INVITING clinic — scopes the row for audit + credit (a team message is never patient-facing). */
+  tenantId: string;
+  recipientPhone: string;
+  templateKey: string;
+  /** From resolved entitlements: whether the clinic's tier sends automated WhatsApp. */
+  automationEnabled: boolean;
+  payload?: Record<string, unknown>;
+};
+
+/**
+ * Operational team/staff message ledger (e.g. team_invite). Distinct from the
+ * patient-service ledger: no patient/appointment, its own `team` thread.
+ *
+ * Credit: a utility-weight (1) clinic message — NOT OTP, so it is gated by the
+ * WhatsApp-automation paywall exactly like any other non-OTP send. On Free it is
+ * `skipped`; the invitee still joins via the universal fallback (log in with
+ * phone+OTP → accept the pending-invitation card, OPR-02), so a skip never blocks
+ * team-building. Scoped to the inviting clinic's tenant for audit + wallet debit.
+ */
+export async function recordTeamMessage(tx: DbTransaction, input: TeamMessageInput) {
+  const weight = input.templateKey.startsWith("marketing") ? 15 : 1;
+  const willSend = input.automationEnabled;
+  const status = willSend ? "queued" : "skipped";
+  const creditCost = willSend && weight > 0 ? weight : 0;
+
+  const inserted = await tx
+    .insert(notificationMessages)
+    .values({
+      tenantId: input.tenantId,
+      appointmentId: null,
+      patientId: null,
+      recipientPhone: input.recipientPhone,
+      thread: "team",
+      templateKey: input.templateKey,
+      category: "team",
+      status,
+      creditWeight: weight,
+      creditCost,
+      payload: input.payload ?? {},
+    })
+    .returning({ id: notificationMessages.id, status: notificationMessages.status });
+
+  return inserted[0]!;
+}
+
 export async function recordPatientMessage(tx: DbTransaction, input: RecordPatientMessageInput) {
   const weight = creditWeightFor(input.templateKey, input.category);
   // OTP is always free and always sends. Other patient-service automation only
