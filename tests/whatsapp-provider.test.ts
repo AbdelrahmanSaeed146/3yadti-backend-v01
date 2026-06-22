@@ -206,6 +206,40 @@ describe("Meta provider — prepared, not enabled (no network)", () => {
     await expect(provider.send(sampleMessage())).rejects.toThrow(/meta_not_enabled/);
   });
 
+  it("prepared auth/account/team keys map to existing simulator templates + Meta names + categories", () => {
+    expect(getTemplateMapping("login_otp")).toMatchObject({
+      simulatorKey: "otp_login",
+      metaTemplateName: "login_otp",
+      isOtp: true,
+      category: "authentication",
+      requiredVars: ["otpCode"],
+    });
+    expect(getTemplateMapping("phone_change_otp")).toMatchObject({ simulatorKey: "phone_change_otp", isOtp: true, category: "authentication" });
+    expect(getTemplateMapping("erasure_otp")).toMatchObject({ simulatorKey: "erasure_otp", isOtp: true, category: "authentication" });
+    // Hot-action OTP reuses the generic simulator code template (approximate); Meta needs its own template.
+    expect(getTemplateMapping("hot_action_otp")).toMatchObject({ simulatorKey: "otp_login", metaTemplateName: "hot_action_otp", isOtp: true, approximate: true });
+    expect(getTemplateMapping("team_invite")).toMatchObject({
+      simulatorKey: "team_invite",
+      metaTemplateName: "team_invite",
+      isOtp: false,
+      category: "utility",
+      requiredVars: ["clinicName", "inviteUrl"],
+    });
+  });
+
+  it("every template mapping declares a WhatsApp/Meta category", () => {
+    const keys = [
+      "booking_otp", "booking_confirmation", "appointment_cancelled", "appointment_cancelled_clinic",
+      "appointment_reassigned", "appointment_rescheduled", "appointment_delayed", "review_thanks",
+      "waitlist_offer", "login_otp", "phone_change_otp", "erasure_otp", "hot_action_otp", "team_invite",
+    ] as const;
+    for (const key of keys) {
+      const mapping = getTemplateMapping(key);
+      expect(mapping, key).toBeTruthy();
+      expect(["authentication", "utility", "marketing", "platform"], key).toContain(mapping!.category);
+    }
+  });
+
   it("buildMetaGraphRequest shapes a valid Cloud API template request (positional params, no token in object)", () => {
     const config = assertMetaConfig(
       makeEnv({

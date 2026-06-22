@@ -14,6 +14,7 @@
  * template identifiers (see templates.ts).
  */
 export type InternalTemplateKey =
+  // --- Patient-service (wired to notifications.whatsapp today) ---
   | "booking_otp"
   | "booking_confirmation"
   | "appointment_cancelled"
@@ -22,7 +23,17 @@ export type InternalTemplateKey =
   | "appointment_rescheduled"
   | "appointment_delayed"
   | "review_thanks"
-  | "waitlist_offer";
+  | "waitlist_offer"
+  // --- Auth / account / team (contracts PREPARED; not yet enqueued). The flows
+  // exist in code but currently only mint OTP challenges / create accounts — they
+  // produce no outbound message yet. Provider mapping + resolver are ready so the
+  // wiring (Slice 3 real-OTP path / a product decision for invites) is fill-in-
+  // the-blanks, not a redesign. See docs/15. ---
+  | "login_otp"
+  | "phone_change_otp"
+  | "erasure_otp"
+  | "hot_action_otp"
+  | "team_invite";
 
 export type MessageLocale = "ar" | "en";
 

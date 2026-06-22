@@ -120,7 +120,7 @@ export async function buildOutboundMessage(tx: DbTransaction, env: Env, row: Not
   }
 
   const tenantRows = await tx
-    .select({ timezone: tenants.timezone, locale: tenants.locale })
+    .select({ timezone: tenants.timezone, locale: tenants.locale, displayName: tenants.displayName })
     .from(tenants)
     .where(eq(tenants.id, row.tenantId))
     .limit(1);
@@ -129,14 +129,22 @@ export async function buildOutboundMessage(tx: DbTransaction, env: Env, row: Not
   const fallbackDoctor = locale === "en" ? "your doctor" : "طبيبك";
   const fallbackTime = locale === "en" ? "soon" : "قريبًا";
   const fallbackPatient = locale === "en" ? "there" : "عميلنا";
+  const fallbackClinic = locale === "en" ? "the clinic" : "العيادة";
 
   const key = row.templateKey as InternalTemplateKey;
   const variables: Record<string, string> = {};
 
   switch (key) {
-    case "booking_otp": {
-      // Dev/simulator: the always-on dev code. Threading the real per-message OTP
-      // to the provider is the Slice 3 "real OTP path" concern.
+    case "booking_otp":
+    case "login_otp":
+    case "phone_change_otp":
+    case "erasure_otp":
+    case "hot_action_otp": {
+      // All OTP templates resolve identically: the code comes from the intent
+      // payload, falling back to the always-on dev code. Threading the REAL
+      // per-message code into the payload (and recording these auth intents at
+      // all) is the Slice 3 "real OTP path" concern — today only booking_otp is
+      // enqueued, and it carries no otpCode, so this falls back to OTP_DEV_CODE.
       variables.otpCode = str(row.payload.otpCode) ?? env.OTP_DEV_CODE;
       break;
     }
@@ -185,9 +193,20 @@ export async function buildOutboundMessage(tx: DbTransaction, env: Env, row: Not
       variables.acceptUrl = acceptUrlFrom(env, row.payload);
       break;
     }
+    case "team_invite": {
+      // Team/practitioner invite. clinicName from the tenant; inviteUrl from the
+      // intent payload (the wiring slice supplies it — see docs/15), falling back
+      // to the patient base URL as a placeholder until the operator-app base URL
+      // is configured.
+      variables.clinicName = tenantRows[0]?.displayName ?? fallbackClinic;
+      variables.inviteUrl = str(row.payload.inviteUrl) ?? env.PUBLIC_PATIENT_BASE_URL;
+      break;
+    }
     default: {
       // Defensive: a key in TEMPLATE_MAP but not handled above (or a non-internal
-      // key that slipped through). Never reached for the 9 enqueued templates.
+      // key that slipped through). Today only the 9 patient-service keys are
+      // enqueued; the prepared auth/account/team keys resolve via the cases above
+      // the moment their flows are wired to enqueue.
       throw new ProviderRejectedError(`unresolved_internal_template:${row.templateKey}`);
     }
   }

@@ -16,17 +16,28 @@ export interface ProviderTemplateMapping {
   metaTemplateName: string;
   metaLanguage: string;
   isOtp: boolean;
+  /**
+   * The WhatsApp/Meta template category this maps to. Drives how Meta classifies
+   * + prices the template (authentication = OTP, utility = transactional,
+   * marketing = promotional). `platform` is internal (founder/admin), not a
+   * customer-facing WhatsApp category. NOTE: this is the provider classification,
+   * distinct from the internal notification_messages.category which drives the
+   * credit weight (creditWeightFor).
+   */
+  category: "authentication" | "utility" | "marketing" | "platform";
   requiredVars: string[];
   /** True where no exact provider template exists yet — mapped to the nearest one. */
   approximate?: boolean;
 }
 
 export const TEMPLATE_MAP: Record<InternalTemplateKey, ProviderTemplateMapping> = {
+  // ── Patient-service (ACTIVE — wired to notifications.whatsapp) ──────────────
   booking_otp: {
     simulatorKey: "booking_otp",
     metaTemplateName: "booking_otp",
     metaLanguage: "ar",
     isOtp: true,
+    category: "authentication",
     requiredVars: ["otpCode"],
   },
   booking_confirmation: {
@@ -34,6 +45,7 @@ export const TEMPLATE_MAP: Record<InternalTemplateKey, ProviderTemplateMapping> 
     metaTemplateName: "booking_confirmation",
     metaLanguage: "ar",
     isOtp: false,
+    category: "utility",
     requiredVars: ["doctorName", "time", "manageUrl"],
   },
   appointment_cancelled: {
@@ -41,6 +53,7 @@ export const TEMPLATE_MAP: Record<InternalTemplateKey, ProviderTemplateMapping> 
     metaTemplateName: "appointment_cancelled",
     metaLanguage: "ar",
     isOtp: false,
+    category: "utility",
     requiredVars: ["doctorName", "time"],
   },
   // Operator-initiated cancel — same patient-facing message as a self-cancel.
@@ -49,6 +62,7 @@ export const TEMPLATE_MAP: Record<InternalTemplateKey, ProviderTemplateMapping> 
     metaTemplateName: "appointment_cancelled",
     metaLanguage: "ar",
     isOtp: false,
+    category: "utility",
     requiredVars: ["doctorName", "time"],
   },
   // Operator reassign to another doctor. No dedicated simulator/Meta template yet;
@@ -59,6 +73,7 @@ export const TEMPLATE_MAP: Record<InternalTemplateKey, ProviderTemplateMapping> 
     metaTemplateName: "appointment_reassigned",
     metaLanguage: "ar",
     isOtp: false,
+    category: "utility",
     requiredVars: ["doctorName", "time"],
     approximate: true,
   },
@@ -67,6 +82,7 @@ export const TEMPLATE_MAP: Record<InternalTemplateKey, ProviderTemplateMapping> 
     metaTemplateName: "appointment_rescheduled",
     metaLanguage: "ar",
     isOtp: false,
+    category: "utility",
     requiredVars: ["doctorName", "oldTime", "newTime", "manageUrl"],
   },
   appointment_delayed: {
@@ -74,13 +90,18 @@ export const TEMPLATE_MAP: Record<InternalTemplateKey, ProviderTemplateMapping> 
     metaTemplateName: "appointment_delayed",
     metaLanguage: "ar",
     isOtp: false,
+    category: "utility",
     requiredVars: ["doctorName", "delayMinutes"],
   },
+  // The simulator classifies review_thanks as `marketing`; Meta would too (it is a
+  // non-transactional "thanks for visiting" nudge). Credit weight today is still 1
+  // (utility-billed: creditWeightFor only charges 15 for keys starting "marketing").
   review_thanks: {
     simulatorKey: "review_thanks",
     metaTemplateName: "review_thanks",
     metaLanguage: "ar",
     isOtp: false,
+    category: "marketing",
     requiredVars: ["patientName", "doctorName"],
   },
   waitlist_offer: {
@@ -88,7 +109,69 @@ export const TEMPLATE_MAP: Record<InternalTemplateKey, ProviderTemplateMapping> 
     metaTemplateName: "waitlist_offer",
     metaLanguage: "ar",
     isOtp: false,
+    category: "utility",
     requiredVars: ["doctorName", "time", "acceptUrl"],
+  },
+
+  // ── Auth / account / team (PREPARED — flows exist, NOT yet enqueued) ────────
+  // Generic phone-login OTP (operator + patient login share one message). Wiring
+  // the actual send is the Slice 3 "real OTP path" (real per-message code +
+  // tenant-scoping for pre-auth flows). Resolver reads otpCode from the payload,
+  // falling back to OTP_DEV_CODE.
+  login_otp: {
+    simulatorKey: "otp_login",
+    metaTemplateName: "login_otp",
+    metaLanguage: "ar",
+    isOtp: true,
+    category: "authentication",
+    requiredVars: ["otpCode"],
+  },
+  // Double-OTP phone change (patient self, operator self, operator-assisted).
+  phone_change_otp: {
+    simulatorKey: "phone_change_otp",
+    metaTemplateName: "phone_change_otp",
+    metaLanguage: "ar",
+    isOtp: true,
+    category: "authentication",
+    requiredVars: ["otpCode"],
+  },
+  // Account erasure confirmation OTP (patient self + operator-assisted).
+  erasure_otp: {
+    simulatorKey: "erasure_otp",
+    metaTemplateName: "erasure_otp",
+    metaLanguage: "ar",
+    isOtp: true,
+    category: "authentication",
+    requiredVars: ["otpCode"],
+  },
+  // Owner step-up OTP for the hot actions (cancel subscription / toggle auto-pay /
+  // data export). There is no dedicated hot-action OTP-code template in the
+  // simulator, so dev reuses the generic `otp_login` code template (approximate);
+  // Meta needs a dedicated `hot_action_otp` authentication template. (The
+  // simulator's `subscription_hot_action` template is a NOTIFICATION-style message
+  // — clinicName + actionRequired — which fits a FUTURE billing grace/floor
+  // warning, not this OTP-code step-up. See docs/15.)
+  hot_action_otp: {
+    simulatorKey: "otp_login",
+    metaTemplateName: "hot_action_otp",
+    metaLanguage: "ar",
+    isOtp: true,
+    category: "authentication",
+    requiredVars: ["otpCode"],
+    approximate: true,
+  },
+  // Team/practitioner invite. The invite flow (operator/team.ts inviteMember)
+  // exists and creates a loginable account, but sends NOTHING out-of-band today
+  // (the invitee logs in to see the pending invite). Wiring an outbound WhatsApp
+  // invite needs a product decision (operator-app base URL for inviteUrl +
+  // team-ledger credit behavior) — see docs/15. Contract prepared.
+  team_invite: {
+    simulatorKey: "team_invite",
+    metaTemplateName: "team_invite",
+    metaLanguage: "ar",
+    isOtp: false,
+    category: "utility",
+    requiredVars: ["clinicName", "inviteUrl"],
   },
 };
 

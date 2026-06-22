@@ -38,27 +38,90 @@ Selected once at boot (`createWhatsAppProvider`). `meta` without credentials thr
 at construction (fail fast) — it never silently falls back or calls Meta with empty
 creds.
 
-## Internal template keys → provider mapping
+## Complete template matrix (every current + expected WhatsApp template)
 
-Internal keys are the stable contract. `src/whatsapp/templates.ts` maps them to the
-simulator template and the (future) Meta template + language. Required variables are
-assembled by the resolver (`src/whatsapp/resolver.ts`) from the domain.
+Internal keys are the stable contract. `src/whatsapp/templates.ts` (`TEMPLATE_MAP`)
+maps each to its simulator template + the (future) Meta template + language +
+category; required variables are assembled by the resolver (`src/whatsapp/resolver.ts`)
+from the domain. The audit below covers **every existing backend action** that sends,
+should send, or logically needs an outbound WhatsApp-style message — not just the
+booking paths — so Meta can be connected later without discovering missing templates.
 
-| Internal key | Simulator template | Meta template (to approve) | Required variables | Source |
-|---|---|---|---|---|
-| `booking_otp` | `booking_otp` | `booking_otp` | `otpCode` | dev code (real per-msg code = Slice 3) |
-| `booking_confirmation` | `booking_confirmation` | `booking_confirmation` | `doctorName, time, manageUrl` | appointment + manage token |
-| `appointment_cancelled` | `appointment_cancelled` | `appointment_cancelled` | `doctorName, time` | appointment |
-| `appointment_cancelled_clinic` | `appointment_cancelled` | `appointment_cancelled` | `doctorName, time` | appointment |
-| `appointment_reassigned` ⚠ | `appointment_cancelled` | **`appointment_reassigned` (new)** | `doctorName, time` | appointment |
-| `appointment_rescheduled` | `appointment_rescheduled` | `appointment_rescheduled` | `doctorName, oldTime, newTime, manageUrl` | appointment + intent payload (D1) |
-| `appointment_delayed` | `appointment_delayed` | `appointment_delayed` | `doctorName, delayMinutes` | appointment + intent payload |
-| `review_thanks` | `review_thanks` | `review_thanks` | `patientName, doctorName` | appointment + patient |
-| `waitlist_offer` | `waitlist_offer` | `waitlist_offer` | `doctorName, time, acceptUrl` | waitlist offer → hold |
+**Status legend:** `ACTIVE` = wired end-to-end and enqueued today · `PREPARED` = flow
+exists in code but produces no outbound message yet; the provider contract (map +
+resolver) is ready, wiring the enqueue is Slice 3 / a product decision · `FUTURE` =
+flow not built yet, template documented · `INTERNAL` = not a customer WhatsApp message.
 
-⚠ `appointment_reassigned` has no exact simulator template; it maps to
-`appointment_cancelled` in dev (approximate). **A dedicated Meta template is still
-needed** (see below).
+| Internal key | Action / flow | Status | Backend trigger | →`notifications.whatsapp` | Simulator tmpl | Meta tmpl prepared | Resolver | Credit | Decision |
+|---|---|---|---|---|---|---|---|---|---|
+| `booking_otp` | Booking OTP (patient funnel) | ACTIVE | `booking/service.ts:320`→`:326` | Yes | `booking_otp` ✓ | `booking_otp` ✓ | ✓ | free (0) | wired · real per-msg code = Slice 3 |
+| `booking_confirmation` | Booking confirmed (funnel · manual · waitlist claim) | ACTIVE | `booking:479`; `bookings:853`; `waitlist/offer:259` | Yes | `booking_confirmation` ✓ | ✓ | ✓ | utility (1) | wired |
+| `appointment_cancelled` | Patient self-cancel | ACTIVE | `manage/service.ts:109`→`:344` | Yes | `appointment_cancelled` ✓ | ✓ | ✓ | utility (1) | wired |
+| `appointment_cancelled_clinic` | Operator / force-close cancel | ACTIVE | `bookings:395/432`→`:677`; `sessions:441`→`:446` | Yes | `appointment_cancelled` ✓ (shared) | ✓ | ✓ | utility (1) | wired |
+| `appointment_reassigned` ⚠ | Operator reassign to another doctor | ACTIVE | `bookings:592`→`:677` | Yes | `appointment_cancelled` (approx) | `appointment_reassigned` ✓ (name reserved) | ✓ | utility (1) | wired · dedicated Meta template still to **approve** |
+| `appointment_rescheduled` | Reschedule (patient + operator) | ACTIVE | `manage:243`→`:344`; `bookings:538`→`:677` | Yes | `appointment_rescheduled` ✓ | ✓ | ✓ | utility (1) | wired |
+| `appointment_delayed` | Delay broadcast | ACTIVE | `queue/service.ts:613`→`:619` | Yes | `appointment_delayed` ✓ | ✓ | ✓ | utility (1) | wired |
+| `review_thanks` | Review nudge after a Seen visit | ACTIVE | `reviews/service.ts:76`→`:81` | Yes | `review_thanks` ✓ | ✓ | ✓ | utility (1) billed · Meta cat = marketing | wired |
+| `waitlist_offer` | Waitlist slot offer | ACTIVE | `waitlist/offer.ts:122`→`:127` | Yes | `waitlist_offer` ✓ | ✓ | ✓ | utility (1) | wired |
+| `login_otp` | Operator + patient phone-login OTP | **PREPARED** | `auth/service.ts:52` `requestOtp` (writes `otp_challenges` only) | No | `otp_login` ✓ | `login_otp` ✓ | ✓ | free (0) | **Slice 3** (real OTP path) + non-tenant scoping decision (see below) |
+| `phone_change_otp` | Phone-change double-OTP (patient self · operator self · operator-assisted) | **PREPARED** | `auth/service.ts:143` `requestPhoneChange`; `patients/operator-identity.ts:65` | No | `phone_change_otp` ✓ | `phone_change_otp` ✓ | ✓ | free (0) | **Slice 3** (real OTP path) |
+| `erasure_otp` | Account-erasure confirmation OTP (patient self · operator-assisted) | **PREPARED** | patient erasure (`patient.ts:317` reuses login OTP); `patients/operator-identity.ts:134` | No | `erasure_otp` ✓ | `erasure_otp` ✓ | ✓ | free (0) | **Slice 3** (real OTP path) |
+| `hot_action_otp` ⚠ | Owner hot-action step-up OTP (cancel sub · auto-pay · data export) | **PREPARED** | `auth/service.ts:266` `requestHotActionOtp`; `exports/service.ts:74` | No | `otp_login` (approx) | `hot_action_otp` ✓ (name reserved) | ✓ | free (0) | **Slice 3** · dedicated Meta template + (optionally) a dedicated simulator OTP template |
+| `team_invite` | Team / practitioner invite | **PREPARED** | `operator/team.ts:95` `inviteMember` (creates account; sends nothing) | No | `team_invite` ✓ | `team_invite` ✓ | ✓ | team/utility (1) intended | **NEEDS PRODUCT DECISION** (see below) |
+
+⚠ `appointment_reassigned` maps to `appointment_cancelled` in the simulator
+(approximate); ⚠ `hot_action_otp` reuses the generic `otp_login` simulator code
+template (approximate). Both reserve a **dedicated Meta template name** to create +
+approve before going live.
+
+### Not in `TEMPLATE_MAP` — documented here so nothing is left disconnected
+
+| Item | Action / flow | Status | Backend trigger | Simulator tmpl | Decision |
+|---|---|---|---|---|---|
+| `platform.data_export` | Founder churn alert when a clinic exports its data | **INTERNAL** — a `notification_messages` ledger row with a sentinel recipient (`platform:founder`); **never enqueued** | `exports/service.ts:245` | `platform_alert` (unused) | **NEEDS PRODUCT DECISION**: is the founder churn alert a WhatsApp message to a founder number, or an in-app `admin.rezrv.com` signal? Today it is neither (ledger-only). Not added to `TEMPLATE_MAP` because it is not a customer WhatsApp send. |
+| `data_export_ready` (proposed) | "Your data export is ready" download link | **FUTURE** — not built; the export is **synchronous** (the archive is returned in the HTTP response, `exports/service.ts:258`), so there is no async "ready" message | — | `data_export` (unused) | documented; build only if export becomes async |
+| `billing_action_required` (proposed) | Billing grace / floor warning to owner/manager | **FUTURE** — not built; the `billing.grace-check` job (docs/08) is not implemented | — | `subscription_hot_action` (unused) | documented; part of the billing-cron / hardening pass |
+| recovery-email verification | Operator recovery-email code | **EMAIL channel** — not WhatsApp | `auth/service.ts:313` `requestRecoveryEmail` (`email_challenges`, stub) | n/a | out of WhatsApp scope (separate email channel; delivery also unimplemented) |
+| team accept / role-change / remove / leave; request ping / execute / decline | Team & request lifecycle | **none today** | `operator/team.ts`, `operator/requests.ts` | n/a | No outbound message defined for the affected member/requester in the current product. Flag if any should notify (not assumed in scope). |
+
+### Every simulator template is accounted for
+
+The standalone simulator (`whatsapp_simulator/templates.js`) registers 14 templates.
+All 14 are now represented above: 9 patient-service (active) + `otp_login` (←
+`login_otp` & `hot_action_otp`) + `phone_change_otp` + `erasure_otp` + `team_invite`
+(prepared) + `data_export` & `subscription_hot_action` & `platform_alert` (documented
+future / internal). **No spare/undocumented simulator template remains.**
+
+## Gaps that need Slice 3 or a product decision (do not silently defer)
+
+1. **Real per-message OTP code (Slice 3 "real OTP path").** Every OTP flow
+   (`login_otp`, `phone_change_otp`, `erasure_otp`, `hot_action_otp`, and the already-
+   wired `booking_otp`) uses the static `OTP_DEV_CODE`. The auth layer stores only a
+   `codeHash` derived from `OTP_DEV_CODE`; no real random code is generated or threaded
+   into a message payload. Sending a real code over Meta requires: generate a random
+   code, thread it into the notification payload (`payload.otpCode`), and record +
+   enqueue the auth intent. The resolver already reads `payload.otpCode` first.
+2. **Non-tenant-scoped auth messages.** Login OTP, operator/patient self phone-change,
+   and self-erasure run **pre-auth / without `app.tenant_id`**, but
+   `notification_messages.tenant_id` is `NOT NULL`. Recording these as notification
+   intents needs an architecture decision: a platform/auth tenant, a nullable
+   `tenant_id`, or a separate auth-message path. (Operator-assisted phone-change/erasure
+   and hot actions DO have the clinic at the call site — those can record once
+   `requestOtp`/`requestHotActionOtp` thread the tenant + enqueue.)
+3. **Team invite delivery (product decision).** `inviteMember` creates a loginable
+   account + an `invited` membership but sends nothing out-of-band; the invitee logs in
+   to see the pending invite (`listMyPendingInvites`). No invite token/URL is stored.
+   Wiring an outbound WhatsApp invite needs: (a) an **operator-app base URL** env (e.g.
+   `PUBLIC_OPERATOR_BASE_URL` — none exists; only `PUBLIC_PATIENT_BASE_URL`), (b) the
+   **team-ledger credit** behavior for team-thread messages, and (c) confirmation that
+   invites should be delivered out-of-band at all vs. login-to-see. The `team_invite`
+   contract (clinicName + inviteUrl) is ready for when this is decided.
+4. **Founder/platform alert channel (product decision).** `platform.data_export` is an
+   internal ledger row with a sentinel recipient. Decide whether founder alerts go out
+   as WhatsApp (to a founder number) or render on the unbuilt `admin.rezrv.com` surface.
+5. **`hot_action_otp` simulator template (optional).** Hot-action OTP currently reuses
+   the generic `otp_login` simulator template. If a distinct dev message is wanted, add
+   a dedicated simulator template (a simulator change — ask first).
 
 ### Dev wire contract (`POST {WHATSAPP_SIMULATOR_BASE_URL}/messages`)
 
@@ -101,9 +164,12 @@ simulator and never double-bills.
 1. Create/verify the **WhatsApp Business Account (WABA)** and the platform-owned
    3yadti number; capture the **phone number id**.
 2. Generate a long-lived **system-user access token** with `whatsapp_business_messaging`.
-3. **Create & get approved** the message templates listed above (Arabic, plus the
-   **new `appointment_reassigned`** template that has no equivalent yet). Template
-   names + languages live in `TEMPLATE_MAP`.
+3. **Create & get approved** the full message-template set (Arabic) named in
+   `TEMPLATE_MAP` — the 9 patient-service templates **plus** the dedicated ones with
+   no exact equivalent yet: `appointment_reassigned` (utility), and the
+   authentication templates `login_otp`, `phone_change_otp`, `erasure_otp`,
+   `hot_action_otp`, plus the `team_invite` (utility) template. Template names +
+   languages + categories all live in `TEMPLATE_MAP` (see the matrix above).
 4. Configure the **webhook**: callback URL `https://<api-host>/v1/webhooks/whatsapp`,
    set `META_WHATSAPP_WEBHOOK_VERIFY_TOKEN`, subscribe to `messages` (statuses).
 5. Set `META_WHATSAPP_APP_SECRET` for signature validation.
@@ -112,12 +178,16 @@ simulator and never double-bills.
    explicit approval.
 
 ### Still needed later (not in this slice)
-- Real Meta credentials + an approved template set (incl. `appointment_reassigned`).
+- Real Meta credentials + an approved template set (the full `TEMPLATE_MAP`, incl.
+  `appointment_reassigned` + the auth/team templates).
 - The real `MetaProvider.send()` Graph call (the request is already shaped by
   `buildMetaGraphRequest`).
 - Webhook status application: map delivery/read statuses to `whatsapp_ledger` by
   `provider_message_id` (the GET/POST stubs exist, inert unless `meta`).
-- Real per-message OTP threading for `booking_otp` over Meta (Slice 3, "real OTP path").
+- **Wiring the PREPARED auth/account/team templates to actually enqueue** — the
+  Slice 3 "real OTP path" (login / phone-change / erasure / hot-action OTP) and the
+  team-invite product decision. Contracts (map + resolver) are ready; see the matrix
+  + the "Gaps that need Slice 3 or a product decision" section above.
 
 ## Webhook stubs (inert unless `meta`)
 `GET /v1/webhooks/whatsapp` — Meta verification handshake.
