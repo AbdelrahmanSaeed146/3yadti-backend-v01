@@ -8,10 +8,12 @@ import type { Env } from "../../config/env.js";
 import type { Db } from "../../db/client.js";
 import {
   completeOnboarding,
+  completeOwnDoctorProfile,
   createBranch,
   createDoctor,
   createService,
   deleteService,
+  getOwnDoctorProfile,
   listAvailabilityRules,
   listBranches,
   listDoctorServices,
@@ -355,6 +357,28 @@ const listAvailabilityRoute = createRoute({
   responses: { 200: { description: "Doctor weekly availability", content: { "application/json": { schema: z.object({ rules: z.array(AvailabilityRuleSchema) }) } } } },
 });
 
+// OPR-02B — the invited doctor's own profile (self-service, after she accepts the
+// invite). `specialty` is an English catalog name or slug — normalized server-side.
+const MyDoctorProfileInputSchema = z.object({
+  display_name: z.string().trim().min(2).max(120),
+  specialty: z.string().trim().min(2).max(120),
+  bio: z.string().trim().max(1000).optional(),
+});
+const getMyDoctorProfileRoute = createRoute({
+  method: "get",
+  path: "/operator/clinics/{clinic_id}/me/doctor-profile",
+  tags: ["operator-onboarding"],
+  request: { params: IdParamsSchema },
+  responses: { 200: { description: "The caller's own doctor profile in this clinic (null before she completes it)", content: { "application/json": { schema: z.object({ doctor: DoctorSchema.nullable() }) } } } },
+});
+const completeMyDoctorProfileRoute = createRoute({
+  method: "put",
+  path: "/operator/clinics/{clinic_id}/me/doctor-profile",
+  tags: ["operator-onboarding"],
+  request: { params: IdParamsSchema, body: { content: { "application/json": { schema: MyDoctorProfileInputSchema } } } },
+  responses: { 200: { description: "Doctor profile created/updated — she now shows on Today + pickers and is bookable once services are mapped", content: { "application/json": { schema: z.object({ doctor: DoctorSchema }) } } } },
+});
+
 export function createOperatorOnboardingRoute(options: OperatorOnboardingRouteOptions) {
   const route = new OpenAPIHono();
 
@@ -368,6 +392,7 @@ export function createOperatorOnboardingRoute(options: OperatorOnboardingRouteOp
   registerServices(route, options);
   registerDoctorServices(route, options);
   registerAvailability(route, options);
+  registerMyDoctorProfile(route, options);
 
   return route;
 }
@@ -543,6 +568,26 @@ function registerAvailability(route: OpenAPIHono, options: OperatorOnboardingRou
     const params = context.req.valid("param");
     const ruleRows = await listAvailabilityRules(options.db, account.user.id, params.clinic_id, params.doctor_id);
     return context.json({ rules: ruleRows.map(availabilityRuleResponse) });
+  });
+}
+
+function registerMyDoctorProfile(route: OpenAPIHono, options: OperatorOnboardingRouteOptions) {
+  route.openapi(getMyDoctorProfileRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const doctor = await getOwnDoctorProfile(options.db, account.user.id, params.clinic_id);
+    return context.json({ doctor: doctor ? doctorResponse(doctor) : null });
+  });
+  route.openapi(completeMyDoctorProfileRoute, async (context) => {
+    const account = await operatorAccount(options, context.req.header("Authorization"));
+    const params = context.req.valid("param");
+    const payload = context.req.valid("json");
+    const doctor = await completeOwnDoctorProfile(options.db, account.user.id, params.clinic_id, withoutUndefined({
+      displayName: payload.display_name,
+      specialty: payload.specialty,
+      bio: payload.bio,
+    }));
+    return context.json({ doctor: doctorResponse(doctor) });
   });
 }
 

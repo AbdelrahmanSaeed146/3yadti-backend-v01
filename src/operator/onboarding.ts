@@ -63,6 +63,13 @@ export type CreateDoctorInput = {
   bio?: string;
 };
 
+export type CompleteDoctorProfileInput = {
+  displayName: string;
+  /** English specialty name or slug from the picker — normalized server-side. */
+  specialty: string;
+  bio?: string;
+};
+
 export type CreateServiceInput = {
   name: string;
   durationMinutes: 10 | 15 | 20 | 30 | 60;
@@ -302,6 +309,76 @@ export async function createDoctor(db: Db, userId: string, clinicId: string, inp
   );
 }
 
+/**
+ * OPR-02B — an invited DOCTOR completes (or re-confirms) their OWN clinic profile
+ * after accepting the invite. Creates the `doctors` row the first time (status
+ * 'active' → the doctor now shows on Today/queue/pickers and becomes bookable once
+ * the owner maps her services and she sets her hours), or updates it on a re-save.
+ * Gated on the caller being an ACTIVE doctor-role member of THIS clinic — she only
+ * ever edits her own profile. replaceDoctorSpecialties also backfills
+ * doctors.specialty + primary_specialty_id from the chosen specialty.
+ */
+export async function completeOwnDoctorProfile(db: Db, userId: string, clinicId: string, input: CompleteDoctorProfileInput) {
+  const membership = await activeMembership(db, userId, clinicId);
+  if (!membership) {
+    throw new ApiError(404, "not_found", "Clinic not found");
+  }
+  if (membership.roleKey !== "doctor") {
+    throw new ApiError(403, "forbidden", "Only a doctor completes a doctor profile");
+  }
+  return handleUniqueConflict(async () =>
+    runWithTenant(db, clinicId, async (tx) => {
+      const existing = await tx
+        .select({ id: doctors.id })
+        .from(doctors)
+        .where(and(eq(doctors.userId, userId), eq(doctors.tenantId, clinicId)))
+        .limit(1);
+
+      let doctorId: string;
+      if (existing[0]) {
+        doctorId = existing[0].id;
+        await tx
+          .update(doctors)
+          .set({ displayName: input.displayName.trim(), bio: input.bio?.trim() || null, status: "active", updatedAt: new Date() })
+          .where(eq(doctors.id, doctorId));
+      } else {
+        const slug = await uniqueDoctorSlug(tx, clinicId, input.displayName);
+        const inserted = await tx
+          .insert(doctors)
+          .values({ tenantId: clinicId, userId, slug, displayName: input.displayName.trim(), specialty: "", bio: input.bio?.trim() || null, status: "active" })
+          .returning();
+        doctorId = inserted[0]!.id;
+        await tx.insert(publicDoctorSlugs).values({ doctorId, tenantId: clinicId, slug, isListed: false });
+      }
+
+      const doctorSpecialties = await replaceDoctorSpecialties(tx, clinicId, doctorId, { primarySpecialtySlug: input.specialty });
+      const rows = await tx.select().from(doctors).where(eq(doctors.id, doctorId)).limit(1);
+      return withDoctorSpecialty(rows[0]!, doctorSpecialties.primary, doctorSpecialties.specialties);
+    }),
+  );
+}
+
+/** OPR-02B pre-fill — the caller's own doctor profile in this clinic, or null if
+ *  she hasn't created one yet. Same doctor-only gate as the write. */
+export async function getOwnDoctorProfile(db: Db, userId: string, clinicId: string) {
+  const membership = await activeMembership(db, userId, clinicId);
+  if (!membership) {
+    throw new ApiError(404, "not_found", "Clinic not found");
+  }
+  if (membership.roleKey !== "doctor") {
+    throw new ApiError(403, "forbidden", "Only a doctor has a doctor profile");
+  }
+  return runWithTenant(db, clinicId, async (tx) => {
+    const rows = await tx.select().from(doctors).where(and(eq(doctors.userId, userId), eq(doctors.tenantId, clinicId))).limit(1);
+    if (!rows[0]) {
+      return null;
+    }
+    const grouped = await doctorSpecialtyRows(tx, [rows[0].id]);
+    const group = grouped.get(rows[0].id) ?? { primary: null, specialties: [] };
+    return withDoctorSpecialty(rows[0], group.primary, group.specialties);
+  });
+}
+
 // Service catalog (CAT-01). Gated by the seeded permission catalog, not the
 // legacy owner/manager setup gate: VIEW is held by all four roles (so reception
 // can read the catalog for walk-ins; the doctor for her own queue), while
@@ -504,6 +581,29 @@ async function handleUniqueConflict<T>(operation: () => Promise<T>) {
 
     throw error;
   }
+}
+
+function slugifyDoctorName(name: string) {
+  const base = name.trim().toLowerCase().replace(/&/g, " ").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return base || "dr";
+}
+
+/** A doctor slug unique within the tenant (uq_doctors_tenant_slug). An Arabic-only
+ *  name slugifies to empty → falls back to "dr"/"dr-2"/…, then a random suffix. */
+async function uniqueDoctorSlug(tx: DbTransaction, clinicId: string, name: string) {
+  const base = slugifyDoctorName(name);
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const slug = attempt === 0 ? base : `${base}-${attempt + 1}`;
+    const clash = await tx
+      .select({ id: doctors.id })
+      .from(doctors)
+      .where(and(eq(doctors.tenantId, clinicId), eq(doctors.slug, slug)))
+      .limit(1);
+    if (!clash[0]) {
+      return slug;
+    }
+  }
+  return `${base}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 /** Extract a PostgreSQL SQLSTATE from an error or its cause chain. Drizzle wraps
